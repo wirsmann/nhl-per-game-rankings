@@ -333,12 +333,13 @@ const SITE_DATA = 'data/';
   const leagueId = () => { const m = $('league').value.trim().match(/(?:hockey\/)?(\d{3,})/); return m && m[1]; };
 
   // Hosted site: the hourly job saves your league's rosters with the official Yahoo API
+  // Returns false when there's no saved Yahoo data yet, so the Tampermonkey helper can be used instead
   async function loadYahooFile() {
-    $('league').parentElement.style.display = $('yahooLoad').style.display = 'none';
     try {
       const res = await fetch(`${SITE_DATA}yahoo.json`, { cache: 'no-cache' });
-      if (!res.ok) { $('yahooStatus').textContent = 'Yahoo league not connected yet.'; return; }
+      if (!res.ok) return false;
       const file = await res.json();
+      $('league').parentElement.style.display = $('yahooLoad').style.display = 'none';
       state.yahoo = {
         names: new Set(file.players.map(p => normName(p.name))),
         lastTeams: new Set(file.players.map(p => lastName(p.name) + '|' + (YAHOO_TEAMS[p.team] || p.team))),
@@ -346,11 +347,12 @@ const SITE_DATA = 'data/';
       };
       $('yahooStatus').textContent = `Yahoo: ${file.players.length} rostered players, checked ${new Date(file.updated).toLocaleString()}. Everyone else is marked FA.`;
       render();
-    } catch (e) { $('yahooStatus').textContent = 'Could not load Yahoo rosters (' + e.message + ').'; }
+      return true;
+    } catch (e) { return false; }
   }
 
   async function loadYahoo(force) {
-    if (typeof SITE_DATA !== 'undefined') return loadYahooFile();
+    if (typeof SITE_DATA !== 'undefined' && await loadYahooFile()) return;
     const lid = leagueId();
     if (!lid) { state.yahoo = null; $('yahooStatus').textContent = ''; render(); return; }
     const cache = JSON.parse(localStorage.getItem('nhlPgYahoo') || 'null');
