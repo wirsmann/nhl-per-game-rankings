@@ -102,7 +102,8 @@ const exists = f => access(f).then(() => true, () => false);
 await mkdir('data', { recursive: true });
 await saveSchedule();
 // Yahoo league rosters (free agents); a Yahoo problem shouldn't stop the NHL stats update
-try { await saveYahoo(process.env, writeIfChanged); } catch (e) { console.error('yahoo:', e.message); process.exitCode = 1; }
+// (shown as a warning on the run, not a failure, so a Yahoo outage doesn't send an email every hour)
+try { await saveYahoo(process.env, writeIfChanged); } catch (e) { console.log(`::warning title=Yahoo::${e.message.replace(/\s+/g, ' ')}`); }
 const current = (await getJson(`${API}componentSeason`)).data[0].seasonId;
 const startYear = Math.floor(current / 10000);
 for (const kind of Object.keys(KINDS)) {
