@@ -1,6 +1,7 @@
 // Reads your Yahoo Fantasy Hockey league's rosters with the official Yahoo Fantasy API
 // and saves them to data/yahoo.json, so the page can flag free agents.
-// Needs these GitHub secrets: YAHOO_CLIENT_ID, YAHOO_CLIENT_SECRET, YAHOO_REFRESH_TOKEN, YAHOO_LEAGUE_ID
+// Needs these GitHub secrets: YAHOO_CLIENT_ID, YAHOO_CLIENT_SECRET, YAHOO_LEAGUE_ID, and a first sign-in:
+// run the "Update NHL stats" workflow by hand with the code Yahoo shows you (or set YAHOO_REFRESH_TOKEN).
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 
@@ -26,20 +27,28 @@ async function storeToken(env, token) {
   console.log('yahoo: saved a new refresh token');
 }
 
-async function signIn(env, refreshToken) {
+async function signIn(env, refreshToken, code) {
   const res = await fetch('https://api.login.yahoo.com/oauth2/get_token', {
     method: 'POST',
     headers: {
       Authorization: 'Basic ' + Buffer.from(`${env.YAHOO_CLIENT_ID}:${env.YAHOO_CLIENT_SECRET}`).toString('base64'),
       'Content-Type': 'application/x-www-form-urlencoded',
     },
-    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken, redirect_uri: 'oob' }),
+    body: new URLSearchParams(code
+      ? { grant_type: 'authorization_code', code, redirect_uri: 'oob' }
+      : { grant_type: 'refresh_token', refresh_token: refreshToken, redirect_uri: 'oob' }),
   });
   if (!res.ok) throw new Error(`Yahoo sign-in failed: HTTP ${res.status} ${await res.text()}`);
   return res.json();
 }
 
 async function accessToken(env) {
+  // First sign-in: the code Yahoo showed you, passed in when running the job by hand
+  if (env.YAHOO_AUTH_CODE) {
+    const t = await signIn(env, null, env.YAHOO_AUTH_CODE.trim());
+    await storeToken(env, t.refresh_token);
+    return t.access_token;
+  }
   // Newest saved token first; the GitHub secret is the starting point (or a reset after re-running the sign-in script)
   const saved = await storedToken(env);
   const tries = [...new Set([saved, env.YAHOO_REFRESH_TOKEN].filter(Boolean))];
@@ -70,7 +79,8 @@ function merge(x) {
 const items = coll => Object.keys(coll || {}).filter(k => /^\d+$/.test(k)).map(k => coll[k]);
 
 export async function saveYahoo(env, writeIfChanged) {
-  if (!env.YAHOO_REFRESH_TOKEN || !env.YAHOO_LEAGUE_ID) { console.log('yahoo: no secrets set, skipped'); return; }
+  if (!env.YAHOO_CLIENT_SECRET || !env.YAHOO_LEAGUE_ID) { console.log('yahoo: no secrets set, skipped'); return; }
+  if (!env.YAHOO_AUTH_CODE && !env.YAHOO_REFRESH_TOKEN && !(await storedToken(env))) { console.log('yahoo: not signed in yet, skipped'); return; }
   const token = await accessToken(env);
   const leagueId = String(env.YAHOO_LEAGUE_ID).match(/(\d+)\/?$/)[1];
   // The league key starts with this season's NHL game id, e.g. 465.l.12345
