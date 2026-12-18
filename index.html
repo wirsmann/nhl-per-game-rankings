@@ -49,6 +49,8 @@
   .busy { font-weight: 600; color: var(--good); }
   .mingp { display: flex; align-items: center; gap: 8px; }
   .controls label.inline { flex-direction: row; align-items: center; gap: 4px; color: var(--text); font-size: 13px; }
+  .inj { display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 11px; font-weight: 700; background: color-mix(in srgb, var(--bad) 16%, transparent); color: var(--bad); cursor: help; }
+  .inj.dtd { background: color-mix(in srgb, #c98a00 20%, transparent); color: #b07800; }
 </style>
 </head>
 <body>
@@ -73,6 +75,7 @@
     <label class="inline" title="25% of the games teams have played in this timeframe"><input type="checkbox" id="minAuto" checked> Auto (25%)</label></span></label>
   <label>Show <select id="view"><option value="pg">Per game</option><option value="tot">Totals</option><option value="z">Z-scores</option></select></label>
   <label>Yahoo <select id="own"><option value="">All players</option><option value="fa">Free agents only</option><option value="taken">Rostered only</option><option value="mine">My team</option></select></label>
+  <label>Injuries <select id="inj"><option value="">Show all</option><option value="healthy">Healthy only</option><option value="hurt">Injured only</option></select></label>
   <label>Search <input type="search" id="q" placeholder="Player or team"></label>
   <label>Categories <span class="cats" id="cats"></span></label>
   <button id="reload">Refresh</button>
@@ -164,6 +167,7 @@ const SITE_DATA = 'data/';
   if (saved.span) $('span').value = saved.span;
   if (saved.view) $('view').value = saved.view;
   if (saved.own) $('own').value = saved.own;
+  if (saved.inj) $('inj').value = saved.inj;
   if (saved.league) $('league').value = saved.league;
   $('minAuto').checked = saved.minAuto !== false;
   $('minGp').value = saved.minGp[minGpKey()] || defaultMinGp();
@@ -175,7 +179,7 @@ const SITE_DATA = 'data/';
     Object.assign(saved, {
       cats: Object.fromEntries(Object.entries(enabled).map(([k, s]) => [k, [...s]])),
       kind: $('kind').value, pos: $('pos').value, span: $('span').value,
-      view: $('view').value, own: $('own').value, league: $('league').value.trim(),
+      view: $('view').value, own: $('own').value, inj: $('inj').value, league: $('league').value.trim(),
     });
     localStorage.setItem('nhlPgPrefs', JSON.stringify(saved));
   }
@@ -296,6 +300,35 @@ const SITE_DATA = 'data/';
       if (i >= 7) next += plays;
     }
     return { left, next };
+  }
+
+  // ---------- Injuries (ESPN's public injury feed, with expected return dates) ----------
+  const ESPN_TEAMS = { LA: 'LAK', NJ: 'NJD', SJ: 'SJS', TB: 'TBL', UTAH: 'UTA' };
+  async function loadInjuries() {
+    try {
+      const res = await fetch('https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/injuries', { cache: 'no-cache' });
+      if (!res.ok) return;
+      const byName = new Map(), byLastTeam = new Map();
+      ((await res.json()).injuries || []).forEach(team => (team.injuries || []).forEach(i => {
+        const a = i.athlete || {}, d = i.details || {};
+        const t = ((a.team && a.team.abbreviation) || '').toUpperCase();
+        const status = ((d.fantasyStatus && d.fantasyStatus.abbreviation) || i.status || '').replace('Day-To-Day', 'DTD');
+        const note = [d.type, d.detail && d.detail !== 'Not Specified' ? d.detail : ''].filter(Boolean).join(', ');
+        const comment = (i.shortComment || '').length > 12 ? i.shortComment : '';
+        const inj = { status, back: d.returnDate || null, note, comment, date: i.date };
+        byName.set(normName(a.displayName), inj);
+        byLastTeam.set(normName(a.lastName) + '|' + (ESPN_TEAMS[t] || t), inj);
+      }));
+      state.injuries = { byName, byLastTeam };
+      render();
+    } catch (e) { /* the injury column just stays hidden */ }
+  }
+  const injuryOf = p => state.injuries && (state.injuries.byName.get(normName(p.name)) || state.injuries.byLastTeam.get(lastName(p.name) + '|' + p.team)) || null;
+  function fmtBack(day) {
+    if (!day) return '';
+    const days = Math.round((Date.parse(day + 'T12:00:00Z') - Date.parse(etToday() + 'T12:00:00Z')) / 864e5);
+    if (days > 150) return 'season';
+    return new Date(day + 'T12:00:00Z').toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
   }
 
   // ---------- Yahoo league (free agents) ----------
@@ -463,6 +496,7 @@ const SITE_DATA = 'data/';
       p.games = gamesFor(p.team);
       p.fa = state.yahoo ? !isTaken(p) : null;
       p.owner = state.yahoo ? state.yahoo.owners.get(normName(p.name)) : null;
+      p.inj = injuryOf(p);
     });
     return { list, cats };
   }
@@ -470,7 +504,7 @@ const SITE_DATA = 'data/';
   function render() {
     if (!state.players.length) return;
     const { list, cats } = compute();
-    const view = $('view').value, own = $('own').value;
+    const view = $('view').value, own = $('own').value, inj = $('inj').value;
     const goalie = $('kind').value === 'goalie';
     const q = $('q').value.trim().toLowerCase();
     const totLabel = $('span').value === 'season' ? 'Season' : 'Total';
@@ -481,6 +515,9 @@ const SITE_DATA = 'data/';
       { key: 'name', label: 'Player', l: true, get: p => p.name, fmt: p => esc(p.name) },
       ...(state.yahoo ? [{ key: 'fa', label: 'Yahoo', l: true, title: 'FA = not on a roster in your Yahoo league', get: p => (p.fa ? 0 : p.owner && p.owner.mine ? 1 : 2),
         fmt: p => (p.fa ? '<span class="fa">FA</span>' : p.owner && p.owner.mine ? '<b>Mine</b>' : '<span class="dim">Taken</span>') }] : []),
+      ...(state.injuries ? [{ key: 'inj', label: 'Injury', l: true, title: 'ESPN injury status and expected return (hover for details)',
+        get: p => (p.inj ? (p.inj.back || '9999') : '~'),
+        fmt: p => (p.inj ? `<span class="inj ${p.inj.status === 'DTD' ? 'dtd' : ''}" title="${esc([p.inj.note, p.inj.comment].filter(Boolean).join(': ') || p.inj.status)}">${esc(p.inj.status)}</span> <span class="dim">${fmtBack(p.inj.back)}</span>` : '') }] : []),
       { key: 'team', label: 'Team', l: true, get: p => p.team, fmt: p => esc(p.team) },
       ...(goalie ? [] : [{ key: 'pos', label: 'Pos', l: true, get: p => p.pos, fmt: p => p.pos }]),
       ...(state.schedule ? [
@@ -507,6 +544,7 @@ const SITE_DATA = 'data/';
     const sc = cols.find(c => c.key === state.sortKey);
     const rows = list
       .filter(p => !q || p.name.toLowerCase().includes(q) || p.team.toLowerCase().includes(q))
+      .filter(p => !state.injuries || !inj || (inj === 'hurt' ? p.inj : !p.inj))
       .filter(p => !state.yahoo || !own || (own === 'fa' ? p.fa : own === 'mine' ? p.owner && p.owner.mine : !p.fa))
       .sort((a, b) => {
         const x = sc.get(a), y = sc.get(b);
@@ -529,7 +567,7 @@ const SITE_DATA = 'data/';
     const th = e.target.closest('th'); if (!th) return;
     const k = th.dataset.k;
     if (state.sortKey === k) state.sortDir *= -1;
-    else { state.sortKey = k; state.sortDir = ['name', 'team', 'pos', 'rank', 'trank', 'fa'].includes(k) ? 1 : -1; }
+    else { state.sortKey = k; state.sortDir = ['name', 'team', 'pos', 'rank', 'trank', 'fa', 'inj'].includes(k) ? 1 : -1; }
     render();
   });
   $('cats').addEventListener('change', e => {
@@ -537,19 +575,20 @@ const SITE_DATA = 'data/';
     e.target.checked ? set.add(e.target.value) : set.delete(e.target.value);
     savePrefs(); render();
   });
-  ['pos', 'minGp', 'minAuto', 'view', 'own'].forEach(id => $(id).addEventListener('change', () => { savePrefs(); render(); }));
+  ['pos', 'minGp', 'minAuto', 'view', 'own', 'inj'].forEach(id => $(id).addEventListener('change', () => { savePrefs(); render(); }));
   $('q').addEventListener('input', render);
   ['span', 'kind'].forEach(id => $(id).addEventListener('change', () => {
     if (!$('minAuto').checked) $('minGp').value = saved.minGp[minGpKey()] || defaultMinGp();
     drawCats(); savePrefs(); load();
   }));
   ['season', 'gameType'].forEach(id => $(id).addEventListener('change', load));
-  $('reload').addEventListener('click', () => { load(); loadSchedule(); if (leagueId()) loadYahoo(true); });
+  $('reload').addEventListener('click', () => { load(); loadSchedule(); loadInjuries(); if (leagueId()) loadYahoo(true); });
   $('yahooLoad').addEventListener('click', () => { savePrefs(); loadYahoo(true); });
   $('league').addEventListener('keydown', e => { if (e.key === 'Enter') { savePrefs(); loadYahoo(true); } });
 
   load();
   loadSchedule();
+  loadInjuries();
   if (leagueId() || typeof SITE_DATA !== 'undefined') loadYahoo(false);
 })();
 </script>
