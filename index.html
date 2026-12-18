@@ -424,10 +424,9 @@ const SITE_DATA = 'data/';
     if (auto) $('minGp').value = Math.max(1, Math.ceil(AUTO_SHARE * Math.max(0, ...state.players.map(p => p.gp))));
     const minGp = Math.max(1, +$('minGp').value || 1);
     const inPos = p => !pos || (pos === 'F' ? p.pos !== 'D' : p.pos === pos);
-    const all = state.players.filter(p => p.gp > 0);
+    const all = state.players.filter(p => p.gp > 0 && inPos(p));
     all.forEach(p => { p.pg = {}; cats.forEach(c => { p.pg[c.key] = c.rate ? p.tot[c.key] : p.tot[c.key] / p.gp; }); });
-    // Scores always compare against every skater (like Yahoo), even when one position is shown,
-    // so a defenseman's goals aren't inflated by only comparing him to other defensemen
+    // Scores compare players against the position shown (D vs D), since lineup slots are by position
     const allPool = all.filter(p => p.gp >= minGp);
     const base = allPool.length > 1 ? allPool : all;
 
@@ -435,8 +434,7 @@ const SITE_DATA = 'data/';
     zScores(all, base, cats, (p, c) => p.pg[c.key]).forEach((r, i) => Object.assign(all[i], r, { rank: null }));
     // Totals: what a player has actually piled up, so games played count
     zScores(all, base, cats, (p, c) => p.tot[c.key]).forEach((r, i) => Object.assign(all[i], { tscore: r.score, trank: null }));
-    // Ranks are within the position shown
-    const list = all.filter(inPos);
+    const list = all;
     const pool = list.filter(p => p.gp >= minGp);
     pool.slice().sort((a, b) => b.score - a.score).forEach((p, i) => { p.rank = i + 1; });
     pool.slice().sort((a, b) => b.tscore - a.tscore).forEach((p, i) => { p.trank = i + 1; });
