@@ -303,17 +303,18 @@ const SITE_DATA = 'data/';
   // otherwise the "Yahoo helper" userscript, which answers window messages.
   let bridgeReady = false;
   window.addEventListener('message', e => {
-    if (e.source === window && e.data && e.data.type === 'yahoo-bridge-ready') bridgeReady = true;
+    if (e.origin === location.origin && e.data && e.data.type === 'yahoo-bridge-ready') bridgeReady = true;
   });
   function bridgeFetch(url) {
     return new Promise((resolve, reject) => {
       const id = Math.random().toString(36).slice(2);
       const done = e => {
-        if (e.source !== window || !e.data || e.data.type !== 'yahoo-result' || e.data.id !== id) return;
+        if (e.origin !== location.origin || !e.data || e.data.type !== 'yahoo-result' || e.data.id !== id) return;
         window.removeEventListener('message', done);
         e.data.error ? reject(new Error(e.data.error)) : resolve(e.data);
       };
       window.addEventListener('message', done);
+      setTimeout(() => { window.removeEventListener('message', done); reject(new Error('the Yahoo helper did not answer')); }, 30000);
       window.postMessage({ type: 'yahoo-fetch', id, url }, '*');
     });
   }
