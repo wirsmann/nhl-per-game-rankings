@@ -50,6 +50,10 @@
 </header>
 
 <div class="controls">
+  <label>Timeframe <select id="span">
+    <option value="season">Full season</option><option value="7">Last 7 days</option>
+    <option value="14">Last 14 days</option><option value="30">Last 30 days</option>
+  </select></label>
   <label>Season <select id="season"></select></label>
   <label>Games <select id="gameType"><option value="2">Regular season</option><option value="3">Playoffs</option></select></label>
   <label>Position <select id="pos">
@@ -87,6 +91,8 @@ const SITE_DATA = 'data/';
   ];
   const API = 'https://api.nhle.com/stats/rest/en/skater/';
   const PAGE = 100; // the NHL API refuses bigger pages
+  // Suggested "min GP to rank" for each timeframe
+  const MIN_GP = { season: 5, 30: 5, 14: 3, 7: 2 };
   const $ = id => document.getElementById(id);
   const saved = JSON.parse(localStorage.getItem('nhlPgPrefs') || '{}');
   const state = { players: [], sortKey: 'rank', sortDir: 1 };
@@ -107,48 +113,68 @@ const SITE_DATA = 'data/';
     $('cats').appendChild(l);
   });
   if (saved.pos != null) $('pos').value = saved.pos;
-  if (saved.minGp) $('minGp').value = saved.minGp;
+  if (saved.span) $('span').value = saved.span;
+  $('minGp').value = (saved.minGp || {})[$('span').value] || MIN_GP[$('span').value];
   if (saved.view) $('view').value = saved.view;
 
   function savePrefs() {
-    localStorage.setItem('nhlPgPrefs', JSON.stringify({
-      cats: [...enabled], pos: $('pos').value, minGp: $('minGp').value, view: $('view').value,
-    }));
+    const minGp = typeof saved.minGp === 'object' ? saved.minGp : {};
+    minGp[$('span').value] = $('minGp').value;
+    Object.assign(saved, { cats: [...enabled], pos: $('pos').value, span: $('span').value, minGp, view: $('view').value });
+    localStorage.setItem('nhlPgPrefs', JSON.stringify(saved));
   }
 
-  function reportUrl(report, season, gameType, start) {
-    const exp = `gameTypeId=${gameType} and seasonId<=${season} and seasonId>=${season}`;
+  const isoDate = d => d.toISOString().slice(0, 10);
+  function reportUrl(report, exp, aggregate, start) {
     const sort = encodeURIComponent('[{"property":"playerId","direction":"ASC"}]');
-    return `${API}${report}?isAggregate=false&isGame=false&sort=${sort}&start=${start}&limit=${PAGE}&cayenneExp=${encodeURIComponent(exp)}`;
+    return `${API}${report}?isAggregate=${aggregate}&isGame=${aggregate}&sort=${sort}&start=${start}&limit=${PAGE}&cayenneExp=${encodeURIComponent(exp)}`;
+  }
+  const seasonExp = (season, gameType) => `gameTypeId=${gameType} and seasonId<=${season} and seasonId>=${season}`;
+  function recentExp(days) {
+    const end = new Date(), start = new Date(Date.now() - (days - 1) * 864e5);
+    return `gameDate<="${isoDate(end)} 23:59:59" and gameDate>="${isoDate(start)}" and gameTypeId=2`;
   }
 
   // Every row of one report, fetched 100 at a time
-  async function getReport(report, season, gameType) {
-    const first = await NHL_FETCH(reportUrl(report, season, gameType, 0));
+  async function getReport(report, exp, aggregate = false) {
+    const first = await NHL_FETCH(reportUrl(report, exp, aggregate, 0));
     const total = first.total || 0;
     const starts = [];
     for (let s = PAGE; s < total; s += PAGE) starts.push(s);
-    const rest = await Promise.all(starts.map(s => NHL_FETCH(reportUrl(report, season, gameType, s))));
+    const rest = await Promise.all(starts.map(s => NHL_FETCH(reportUrl(report, exp, aggregate, s))));
     return [first, ...rest].flatMap(r => r.data || []);
   }
 
   async function load() {
+    const span = $('span').value, recent = span !== 'season';
     const season = $('season').value, gameType = $('gameType').value;
+    $('season').disabled = $('gameType').disabled = recent;
     setStatus('Loading NHL stats…');
     try {
       let summary, realtime, updated = new Date();
       if (typeof SITE_DATA !== 'undefined') {
-        // Hosted site: stats are saved to data/<season>-<type>.json every hour
-        const res = await fetch(`${SITE_DATA}${season}-${gameType}.json`, { cache: 'no-cache' });
-        if (res.status === 404) throw new Error('no games saved for that season yet');
+        // Hosted site: stats are saved to data/*.json every hour
+        const name = recent ? `recent-${span}` : `${season}-${gameType}`;
+        const res = await fetch(`${SITE_DATA}${name}.json`, { cache: 'no-cache' });
+        if (res.status === 404) throw new Error(recent ? 'no recent games saved yet' : 'no games saved for that season yet');
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const file = await res.json();
         summary = realtime = file.players;
         updated = new Date(file.updated);
+      } else if (recent) {
+        // Date-range totals don't include teams, so take those from the season list
+        let teams;
+        [summary, realtime, teams] = await Promise.all([
+          getReport('summary', recentExp(+span), true),
+          getReport('realtime', recentExp(+span), true),
+          getReport('summary', seasonExp($('season').options[0].value, 2)),
+        ]);
+        const team = new Map(teams.map(t => [t.playerId, t.teamAbbrevs]));
+        summary.forEach(s => { s.teamAbbrevs = team.get(s.playerId) || ''; });
       } else {
         [summary, realtime] = await Promise.all([
-          getReport('summary', season, gameType),
-          getReport('realtime', season, gameType),
+          getReport('summary', seasonExp(season, gameType)),
+          getReport('realtime', seasonExp(season, gameType)),
         ]);
       }
       const rt = new Map(realtime.map(r => [r.playerId, r]));
@@ -161,7 +187,7 @@ const SITE_DATA = 'data/';
         CATS.forEach(c => { p.tot[c.key] = Number((c.src === 'summary' ? s : r)[c.field]) || 0; });
         return p;
       });
-      if (!state.players.length && $('season').selectedIndex === 0 && gameType === '2') {
+      if (!recent && !state.players.length && $('season').selectedIndex === 0 && gameType === '2') {
         // Brand-new season with no games yet: fall back to last season
         $('season').selectedIndex = 1;
         return load();
@@ -180,6 +206,26 @@ const SITE_DATA = 'data/';
   const fmtToi = s => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`;
   function setStatus(msg, err) { $('status').textContent = msg; $('status').className = 'status' + (err ? ' err' : ''); }
 
+  // Adds up z-scores of value(p, cat) across the categories; the mean / SD come from
+  // the ranked pool only, so 1-game samples don't skew the scale
+  function zScores(list, base, cats, value) {
+    const dist = cats.map(c => {
+      const v = base.map(p => value(p, c));
+      const mean = v.reduce((a, b) => a + b, 0) / (v.length || 1);
+      const sd = Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / (v.length || 1));
+      return { mean, sd };
+    });
+    return list.map(p => {
+      const z = {};
+      let score = 0;
+      cats.forEach((c, i) => {
+        z[c.key] = dist[i].sd ? (value(p, c) - dist[i].mean) / dist[i].sd : 0;
+        score += z[c.key];
+      });
+      return { z, score };
+    });
+  }
+
   function compute() {
     const cats = CATS.filter(c => enabled.has(c.key));
     const pos = $('pos').value;
@@ -187,28 +233,15 @@ const SITE_DATA = 'data/';
     const inPos = p => !pos || (pos === 'F' ? p.pos !== 'D' : p.pos === pos);
     const list = state.players.filter(p => p.gp > 0 && inPos(p));
     list.forEach(p => { p.pg = {}; cats.forEach(c => { p.pg[c.key] = p.tot[c.key] / p.gp; }); });
-
-    // Mean / SD from the ranked pool only, so 1-game samples don't skew the scale
     const pool = list.filter(p => p.gp >= minGp);
     const base = pool.length > 1 ? pool : list;
-    const dist = {};
-    cats.forEach(c => {
-      const v = base.map(p => p.pg[c.key]);
-      const mean = v.reduce((a, b) => a + b, 0) / (v.length || 1);
-      const sd = Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / (v.length || 1));
-      dist[c.key] = { mean, sd };
-    });
-    list.forEach(p => {
-      p.z = {};
-      p.score = 0;
-      cats.forEach(c => {
-        const d = dist[c.key];
-        p.z[c.key] = d.sd ? (p.pg[c.key] - d.mean) / d.sd : 0;
-        p.score += p.z[c.key];
-      });
-      p.rank = null;
-    });
+
+    // Per game: what a player gives you on nights he plays (best for pickups)
+    zScores(list, base, cats, (p, c) => p.pg[c.key]).forEach((r, i) => Object.assign(list[i], r, { rank: null }));
     pool.slice().sort((a, b) => b.score - a.score).forEach((p, i) => { p.rank = i + 1; });
+    // Totals: what a player has actually piled up, so games played count
+    zScores(list, base, cats, (p, c) => p.tot[c.key]).forEach((r, i) => Object.assign(list[i], { tz: r.z, tscore: r.score, trank: null }));
+    pool.slice().sort((a, b) => b.tscore - a.tscore).forEach((p, i) => { p.trank = i + 1; });
     return { list, cats };
   }
 
@@ -216,14 +249,18 @@ const SITE_DATA = 'data/';
     const { list, cats } = compute();
     const view = $('view').value;
     const q = $('q').value.trim().toLowerCase();
+    const totLabel = $('span').value === 'season' ? 'Season' : 'Total';
+    const dash = '<span class="dim">–</span>';
     const cols = [
-      { key: 'rank', label: 'Rank', get: p => p.rank ?? Infinity, cls: 'rank', fmt: p => p.rank ?? '<span class="dim">–</span>' },
+      { key: 'rank', label: 'GP Rank', title: 'Rank by per-game value', get: p => p.rank ?? Infinity, cls: 'rank', fmt: p => p.rank ?? dash },
       { key: 'name', label: 'Player', l: true, get: p => p.name, fmt: p => esc(p.name) },
       { key: 'team', label: 'Team', l: true, get: p => p.team, fmt: p => esc(p.team) },
       { key: 'pos', label: 'Pos', l: true, get: p => p.pos, fmt: p => p.pos },
       { key: 'gp', label: 'GP', get: p => p.gp, fmt: p => p.gp },
       { key: 'toi', label: 'TOI/GP', get: p => p.toi, fmt: p => fmtToi(p.toi) },
-      { key: 'score', label: 'Score/GP', cls: 'score', get: p => p.score, fmt: p => signed(p.score) },
+      { key: 'score', label: 'Score/GP', title: 'Sum of per-game z-scores', cls: 'score', get: p => p.score, fmt: p => signed(p.score) },
+      { key: 'trank', label: `${totLabel} Rank`, title: 'Rank by totals, so games played count', grp: true, get: p => p.trank ?? Infinity, fmt: p => p.trank ?? dash },
+      { key: 'tscore', label: `${totLabel} Score`, title: 'Sum of z-scores of the totals', get: p => p.tscore, fmt: p => signed(p.tscore) },
       ...cats.map((c, i) => ({
         key: 'c_' + c.key, label: c.label, grp: i === 0,
         get: p => view === 'tot' ? p.tot[c.key] : view === 'z' ? p.z[c.key] : p.pg[c.key],
@@ -241,7 +278,7 @@ const SITE_DATA = 'data/';
       });
 
     $('tbl').tHead.innerHTML = '<tr>' + cols.map(c =>
-      `<th data-k="${c.key}" class="${c.l ? 'l' : ''} ${c.grp ? 'grp' : ''} ${c.key === state.sortKey ? 'sorted' : ''}">${c.label}${c.key === state.sortKey ? (state.sortDir < 0 ? ' ▼' : ' ▲') : ''}</th>`
+      `<th data-k="${c.key}" title="${c.title || ''}" class="${c.l ? 'l' : ''} ${c.grp ? 'grp' : ''} ${c.key === state.sortKey ? 'sorted' : ''}">${c.label}${c.key === state.sortKey ? (state.sortDir < 0 ? ' ▼' : ' ▲') : ''}</th>`
     ).join('') + '</tr>';
     $('tbl').tBodies[0].innerHTML = rows.map(p => '<tr>' + cols.map(c =>
       `<td class="${c.l ? 'l' : ''} ${c.cls || ''} ${c.grp ? 'grp' : ''}">${c.fmt(p)}</td>`
@@ -255,7 +292,7 @@ const SITE_DATA = 'data/';
     const th = e.target.closest('th'); if (!th) return;
     const k = th.dataset.k;
     if (state.sortKey === k) state.sortDir *= -1;
-    else { state.sortKey = k; state.sortDir = ['name', 'team', 'pos', 'rank'].includes(k) ? 1 : -1; }
+    else { state.sortKey = k; state.sortDir = ['name', 'team', 'pos', 'rank', 'trank'].includes(k) ? 1 : -1; }
     render();
   });
   $('cats').addEventListener('change', e => {
@@ -264,6 +301,11 @@ const SITE_DATA = 'data/';
   });
   ['pos', 'minGp', 'view'].forEach(id => $(id).addEventListener('change', () => { savePrefs(); render(); }));
   $('q').addEventListener('input', render);
+  $('span').addEventListener('change', () => {
+    const span = $('span').value;
+    $('minGp').value = (saved.minGp && saved.minGp[span]) || MIN_GP[span];
+    savePrefs(); load();
+  });
   ['season', 'gameType'].forEach(id => $(id).addEventListener('change', load));
   $('reload').addEventListener('click', load);
 

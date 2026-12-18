@@ -24,10 +24,10 @@ async function getJson(url, tries = 3) {
   }
 }
 
-async function getReport(report, season, gameType) {
-  const exp = encodeURIComponent(`gameTypeId=${gameType} and seasonId<=${season} and seasonId>=${season}`);
+// exp is the NHL API filter; aggregate=true adds up games inside a date range
+async function getReport(report, exp, aggregate = false) {
   const sort = encodeURIComponent('[{"property":"playerId","direction":"ASC"}]');
-  const url = start => `${API}skater/${report}?isAggregate=false&isGame=false&sort=${sort}&start=${start}&limit=${PAGE}&cayenneExp=${exp}`;
+  const url = start => `${API}skater/${report}?isAggregate=${aggregate}&isGame=${aggregate}&sort=${sort}&start=${start}&limit=${PAGE}&cayenneExp=${encodeURIComponent(exp)}`;
   const first = await getJson(url(0));
   const rows = [...(first.data || [])];
   for (let s = PAGE; s < (first.total || 0); s += PAGE) rows.push(...((await getJson(url(s))).data || []));
@@ -36,18 +36,26 @@ async function getReport(report, season, gameType) {
 
 const pick = (obj, keys) => Object.fromEntries(keys.map(k => [k, obj[k] ?? null]));
 
-async function save(season, gameType) {
-  const [summary, realtime] = await Promise.all([getReport('summary', season, gameType), getReport('realtime', season, gameType)]);
+const seasonExp = (season, gameType) => `gameTypeId=${gameType} and seasonId<=${season} and seasonId>=${season}`;
+const isoDate = d => d.toISOString().slice(0, 10);
+
+// Saves one file of player rows; returns the rows
+async function save(name, exp, aggregate = false, teams = null) {
+  const [summary, realtime] = await Promise.all([getReport('summary', exp, aggregate), getReport('realtime', exp, aggregate)]);
   const rt = new Map(realtime.map(r => [r.playerId, r]));
   const players = summary.map(s => ({ ...pick(s, FIELDS.summary), ...pick(rt.get(s.playerId) || {}, FIELDS.realtime) }));
-  if (!players.length) { console.log(`${season}-${gameType}: no games yet`); return; }
-  players.forEach(p => { p.timeOnIcePerGame = Math.round(p.timeOnIcePerGame || 0); });
-  const file = `data/${season}-${gameType}.json`;
+  if (!players.length) { console.log(`${name}: no games yet`); return players; }
+  players.forEach(p => {
+    p.timeOnIcePerGame = Math.round(p.timeOnIcePerGame || 0);
+    if (teams) p.teamAbbrevs = teams.get(p.playerId) || ''; // date-range totals have no team
+  });
+  const file = `data/${name}.json`;
   // Only rewrite when a stat changed, so the repo gets one commit per game night, not one per hour
   const old = await readFile(file, 'utf8').then(JSON.parse, () => null);
-  if (old && JSON.stringify(old.players) === JSON.stringify(players)) { console.log(`${file}: unchanged`); return; }
-  await writeFile(file, JSON.stringify({ updated: new Date().toISOString(), season, gameType, players }));
+  if (old && JSON.stringify(old.players) === JSON.stringify(players)) { console.log(`${file}: unchanged`); return players; }
+  await writeFile(file, JSON.stringify({ updated: new Date().toISOString(), name, players }));
   console.log(`${file}: ${players.length} skaters`);
+  return players;
 }
 
 const exists = f => access(f).then(() => true, () => false);
@@ -55,11 +63,20 @@ const exists = f => access(f).then(() => true, () => false);
 await mkdir('data', { recursive: true });
 const current = (await getJson(`${API}componentSeason`)).data[0].seasonId;
 const startYear = Math.floor(current / 10000);
-await save(current, 2);
-await save(current, 3);
+const regular = await save(`${current}-2`, seasonExp(current, 2));
+await save(`${current}-3`, seasonExp(current, 3));
+
+// Hot players: regular-season totals over the last 7, 14 and 30 days
+const teams = new Map(regular.map(p => [p.playerId, p.teamAbbrevs]));
+for (const days of [7, 14, 30]) {
+  const start = new Date(Date.now() - (days - 1) * 864e5);
+  const exp = `gameDate<="${isoDate(new Date())} 23:59:59" and gameDate>="${isoDate(start)}" and gameTypeId=2`;
+  await save(`recent-${days}`, exp, true, teams);
+}
+
 for (let y = startYear - 1; y >= startYear - PAST_SEASONS; y--) {
   const season = `${y}${y + 1}`;
   for (const gameType of [2, 3]) {
-    if (!(await exists(`data/${season}-${gameType}.json`))) await save(season, gameType);
+    if (!(await exists(`data/${season}-${gameType}.json`))) await save(`${season}-${gameType}`, seasonExp(season, gameType));
   }
 }
