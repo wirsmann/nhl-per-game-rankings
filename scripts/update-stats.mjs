@@ -2,8 +2,10 @@
 //   data/<season>-<gameType>.json and data/recent-<days>.json        skaters
 //   data/goalies-<season>-<gameType>.json and goalies-recent-<days>   goalies
 //   data/schedule.json                                                games per team, this week and next
+//   data/yahoo.json                                                   your Yahoo league's rosters (scripts/yahoo.mjs)
 // The current season is refreshed every run; past seasons are fetched once.
 import { mkdir, writeFile, readFile, access } from 'node:fs/promises';
+import { saveYahoo } from './yahoo.mjs';
 
 const API = 'https://api.nhle.com/stats/rest/en/';
 const PAGE = 100; // the NHL API refuses bigger pages
@@ -99,6 +101,8 @@ const exists = f => access(f).then(() => true, () => false);
 
 await mkdir('data', { recursive: true });
 await saveSchedule();
+// Yahoo league rosters (free agents); a Yahoo problem shouldn't stop the NHL stats update
+try { await saveYahoo(process.env, writeIfChanged); } catch (e) { console.error('yahoo:', e.message); process.exitCode = 1; }
 const current = (await getJson(`${API}componentSeason`)).data[0].seasonId;
 const startYear = Math.floor(current / 10000);
 for (const kind of Object.keys(KINDS)) {

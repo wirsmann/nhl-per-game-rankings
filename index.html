@@ -72,7 +72,7 @@
   <label>Min GP to rank <span class="mingp"><input type="number" id="minGp" min="1" value="5">
     <label class="inline" title="25% of the games teams have played in this timeframe"><input type="checkbox" id="minAuto" checked> Auto (25%)</label></span></label>
   <label>Show <select id="view"><option value="pg">Per game</option><option value="tot">Totals</option><option value="z">Z-scores</option></select></label>
-  <label>Yahoo <select id="own"><option value="">All players</option><option value="fa">Free agents only</option><option value="taken">Rostered only</option></select></label>
+  <label>Yahoo <select id="own"><option value="">All players</option><option value="fa">Free agents only</option><option value="taken">Rostered only</option><option value="mine">My team</option></select></label>
   <label>Search <input type="search" id="q" placeholder="Player or team"></label>
   <label>Categories <span class="cats" id="cats"></span></label>
   <button id="reload">Refresh</button>
@@ -332,7 +332,25 @@ const SITE_DATA = 'data/';
   const YAHOO_TEAMS = { SJ: 'SJS', TB: 'TBL', LA: 'LAK', NJ: 'NJD', MON: 'MTL', WAS: 'WSH', CLS: 'CBJ', NAS: 'NSH', CAL: 'CGY', ARI: 'UTA', UTAH: 'UTA' };
   const leagueId = () => { const m = $('league').value.trim().match(/(?:hockey\/)?(\d{3,})/); return m && m[1]; };
 
+  // Hosted site: the hourly job saves your league's rosters with the official Yahoo API
+  async function loadYahooFile() {
+    $('league').parentElement.style.display = $('yahooLoad').style.display = 'none';
+    try {
+      const res = await fetch(`${SITE_DATA}yahoo.json`, { cache: 'no-cache' });
+      if (!res.ok) { $('yahooStatus').textContent = 'Yahoo league not connected yet.'; return; }
+      const file = await res.json();
+      state.yahoo = {
+        names: new Set(file.players.map(p => normName(p.name))),
+        lastTeams: new Set(file.players.map(p => lastName(p.name) + '|' + (YAHOO_TEAMS[p.team] || p.team))),
+        owners: new Map(file.players.map(p => [normName(p.name), p])),
+      };
+      $('yahooStatus').textContent = `Yahoo: ${file.league}, ${file.players.length} rostered players, checked ${new Date(file.updated).toLocaleString()}. Everyone else is marked FA.`;
+      render();
+    } catch (e) { $('yahooStatus').textContent = 'Could not load Yahoo rosters (' + e.message + ').'; }
+  }
+
   async function loadYahoo(force) {
+    if (typeof SITE_DATA !== 'undefined') return loadYahooFile();
     const lid = leagueId();
     if (!lid) { state.yahoo = null; $('yahooStatus').textContent = ''; render(); return; }
     const cache = JSON.parse(localStorage.getItem('nhlPgYahoo') || 'null');
@@ -381,7 +399,7 @@ const SITE_DATA = 'data/';
     }
   }
   function useYahoo(data) {
-    state.yahoo = { names: new Set(data.names), lastTeams: new Set(data.lastTeams) };
+    state.yahoo = { names: new Set(data.names), lastTeams: new Set(data.lastTeams), owners: new Map() };
     $('yahooStatus').textContent = `${data.names.length} rostered players in your league, checked ${new Date(data.at).toLocaleTimeString()}. Everyone else is marked FA.`;
     render();
   }
@@ -441,6 +459,7 @@ const SITE_DATA = 'data/';
     list.forEach(p => {
       p.games = gamesFor(p.team);
       p.fa = state.yahoo ? !isTaken(p) : null;
+      p.owner = state.yahoo ? state.yahoo.owners.get(normName(p.name)) : null;
     });
     return { list, cats };
   }
@@ -457,7 +476,8 @@ const SITE_DATA = 'data/';
     const cols = [
       { key: 'rank', label: 'GP Rank', title: 'Rank by per-game value', get: p => p.rank ?? Infinity, cls: 'rank', fmt: p => p.rank ?? dash },
       { key: 'name', label: 'Player', l: true, get: p => p.name, fmt: p => esc(p.name) },
-      ...(state.yahoo ? [{ key: 'fa', label: 'Yahoo', l: true, title: 'FA = not on a roster in your Yahoo league', get: p => (p.fa ? 0 : 1), fmt: p => (p.fa ? '<span class="fa">FA</span>' : '') }] : []),
+      ...(state.yahoo ? [{ key: 'fa', label: 'Yahoo', l: true, title: 'FA = not on a roster in your Yahoo league', get: p => (p.fa ? '' : p.owner ? (p.owner.mine ? ' ' : p.owner.owner) : '~'),
+        fmt: p => (p.fa ? '<span class="fa">FA</span>' : p.owner ? (p.owner.mine ? '<b>Mine</b>' : `<span class="dim">${esc(p.owner.owner)}</span>`) : '') }] : []),
       { key: 'team', label: 'Team', l: true, get: p => p.team, fmt: p => esc(p.team) },
       ...(goalie ? [] : [{ key: 'pos', label: 'Pos', l: true, get: p => p.pos, fmt: p => p.pos }]),
       ...(state.schedule ? [
@@ -484,7 +504,7 @@ const SITE_DATA = 'data/';
     const sc = cols.find(c => c.key === state.sortKey);
     const rows = list
       .filter(p => !q || p.name.toLowerCase().includes(q) || p.team.toLowerCase().includes(q))
-      .filter(p => !state.yahoo || !own || (own === 'fa' ? p.fa : !p.fa))
+      .filter(p => !state.yahoo || !own || (own === 'fa' ? p.fa : own === 'mine' ? p.owner && p.owner.mine : !p.fa))
       .sort((a, b) => {
         const x = sc.get(a), y = sc.get(b);
         const cmp = typeof x === 'string' ? x.localeCompare(y) : x - y;
@@ -527,7 +547,7 @@ const SITE_DATA = 'data/';
 
   load();
   loadSchedule();
-  if (leagueId()) loadYahoo(false);
+  if (leagueId() || typeof SITE_DATA !== 'undefined') loadYahoo(false);
 })();
 </script>
 </body>
