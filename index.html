@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NHL Per-Game Skater Rankings</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #677085; --line: #e3e6ec;
+    --accent: #2457c5; --good: #1d7f4e; --bad: #b3372f; --head: #eef1f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171d; --card: #1c2029; --text: #e6e9ef; --muted: #98a1b3; --line: #2d3340;
+            --accent: #7aa2ff; --good: #5cc98d; --bad: #ff7b72; --head: #232836; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 18px 24px 8px; }
+  h1 { margin: 0 0 4px; font-size: 22px; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px 18px; align-items: end; padding: 12px 24px; }
+  .controls label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  select, input[type=number], input[type=search] {
+    font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--text);
+  }
+  input[type=number] { width: 70px; }
+  .cats { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+  .cats label { flex-direction: row; align-items: center; gap: 4px; color: var(--text); font-size: 13px; }
+  button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
+  .status { padding: 0 24px 8px; color: var(--muted); font-size: 13px; min-height: 20px; }
+  .status.err { color: var(--bad); }
+  .wrap { margin: 0 24px 24px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow: auto; max-height: calc(100vh - 220px); }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 6px 8px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--line); }
+  th { position: sticky; top: 0; background: var(--head); cursor: pointer; user-select: none; font-size: 12px; z-index: 1; }
+  th.l, td.l { text-align: left; }
+  th.sorted { color: var(--accent); }
+  tbody tr:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+  td.rank { font-weight: 600; }
+  td.score { font-weight: 600; }
+  .pos { color: var(--good); } .neg { color: var(--bad); }
+  .dim { color: var(--muted); }
+  .grp { border-left: 2px solid var(--line); }
+</style>
+</head>
+<body>
+<header>
+  <h1>NHL Per-Game Skater Rankings</h1>
+  <div class="sub">Live NHL stats. Each category is divided by games played, turned into a z-score against the ranked pool, and the z-scores are summed. Higher score = more fantasy value per game.</div>
+</header>
+
+<div class="controls">
+  <label>Season <select id="season"></select></label>
+  <label>Games <select id="gameType"><option value="2">Regular season</option><option value="3">Playoffs</option></select></label>
+  <label>Position <select id="pos">
+    <option value="">All skaters</option><option value="F">Forwards</option><option value="C">C</option>
+    <option value="L">LW</option><option value="R">RW</option><option value="D">D</option>
+  </select></label>
+  <label>Min GP to rank <input type="number" id="minGp" min="1" value="5"></label>
+  <label>Show <select id="view"><option value="pg">Per game</option><option value="tot">Season totals</option><option value="z">Z-scores</option></select></label>
+  <label>Search <input type="search" id="q" placeholder="Player or team"></label>
+  <label>Categories <span class="cats" id="cats"></span></label>
+  <button id="reload">Reload</button>
+</div>
+<div class="status" id="status">Loading…</div>
+<div class="wrap"><table id="tbl"><thead></thead><tbody></tbody></table></div>
+
+<script>
+const SITE_DATA = 'data/';
+(() => {
+  'use strict';
+  // Category key -> label and where it comes from in the NHL stats API
+  const CATS = [
+    { key: 'g',   label: 'G',   src: 'summary',  field: 'goals' },
+    { key: 'a',   label: 'A',   src: 'summary',  field: 'assists' },
+    { key: 'pm',  label: '+/-', src: 'summary',  field: 'plusMinus' },
+    { key: 'pim', label: 'PIM', src: 'summary',  field: 'penaltyMinutes' },
+    { key: 'ppp', label: 'PPP', src: 'summary',  field: 'ppPoints' },
+    { key: 'gwg', label: 'GWG', src: 'summary',  field: 'gameWinningGoals' },
+    { key: 'sog', label: 'SOG', src: 'summary',  field: 'shots' },
+    { key: 'hit', label: 'HIT', src: 'realtime', field: 'hits' },
+    { key: 'blk', label: 'BLK', src: 'realtime', field: 'blockedShots' },
+    // Off by default (not in Wes's league), available to toggle on
+    { key: 'pts', label: 'PTS', src: 'summary',  field: 'points', off: true },
+    { key: 'shp', label: 'SHP', src: 'summary',  field: 'shPoints', off: true },
+    { key: 'tk',  label: 'TK',  src: 'realtime', field: 'takeaways', off: true },
+  ];
+  const API = 'https://api.nhle.com/stats/rest/en/skater/';
+  const PAGE = 100; // the NHL API refuses bigger pages
+  const $ = id => document.getElementById(id);
+  const saved = JSON.parse(localStorage.getItem('nhlPgPrefs') || '{}');
+  const state = { players: [], sortKey: 'rank', sortDir: 1 };
+
+  // Seasons: NHL season ids look like 20262027; a new season starts around October
+  const now = new Date();
+  const startYear = now.getMonth() >= 8 ? now.getFullYear() : now.getFullYear() - 1;
+  for (let y = startYear; y >= startYear - 10; y--) {
+    const o = document.createElement('option');
+    o.value = `${y}${y + 1}`; o.textContent = `${y}-${String(y + 1).slice(2)}`;
+    $('season').appendChild(o);
+  }
+
+  const enabled = new Set(saved.cats || CATS.filter(c => !c.off).map(c => c.key));
+  CATS.forEach(c => {
+    const l = document.createElement('label');
+    l.innerHTML = `<input type="checkbox" value="${c.key}" ${enabled.has(c.key) ? 'checked' : ''}> ${c.label}`;
+    $('cats').appendChild(l);
+  });
+  if (saved.pos != null) $('pos').value = saved.pos;
+  if (saved.minGp) $('minGp').value = saved.minGp;
+  if (saved.view) $('view').value = saved.view;
+
+  function savePrefs() {
+    localStorage.setItem('nhlPgPrefs', JSON.stringify({
+      cats: [...enabled], pos: $('pos').value, minGp: $('minGp').value, view: $('view').value,
+    }));
+  }
+
+  function reportUrl(report, season, gameType, start) {
+    const exp = `gameTypeId=${gameType} and seasonId<=${season} and seasonId>=${season}`;
+    const sort = encodeURIComponent('[{"property":"playerId","direction":"ASC"}]');
+    return `${API}${report}?isAggregate=false&isGame=false&sort=${sort}&start=${start}&limit=${PAGE}&cayenneExp=${encodeURIComponent(exp)}`;
+  }
+
+  // Every row of one report, fetched 100 at a time
+  async function getReport(report, season, gameType) {
+    const first = await NHL_FETCH(reportUrl(report, season, gameType, 0));
+    const total = first.total || 0;
+    const starts = [];
+    for (let s = PAGE; s < total; s += PAGE) starts.push(s);
+    const rest = await Promise.all(starts.map(s => NHL_FETCH(reportUrl(report, season, gameType, s))));
+    return [first, ...rest].flatMap(r => r.data || []);
+  }
+
+  async function load() {
+    const season = $('season').value, gameType = $('gameType').value;
+    setStatus('Loading NHL stats…');
+    try {
+      let summary, realtime, updated = new Date();
+      if (typeof SITE_DATA !== 'undefined') {
+        // Hosted site: stats are saved to data/<season>-<type>.json every hour
+        const res = await fetch(`${SITE_DATA}${season}-${gameType}.json`, { cache: 'no-cache' });
+        if (res.status === 404) throw new Error('no games saved for that season yet');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const file = await res.json();
+        summary = realtime = file.players;
+        updated = new Date(file.updated);
+      } else {
+        [summary, realtime] = await Promise.all([
+          getReport('summary', season, gameType),
+          getReport('realtime', season, gameType),
+        ]);
+      }
+      const rt = new Map(realtime.map(r => [r.playerId, r]));
+      state.players = summary.map(s => {
+        const r = rt.get(s.playerId) || {};
+        const p = {
+          id: s.playerId, name: s.skaterFullName, team: lastTeam(s.teamAbbrevs),
+          pos: s.positionCode, gp: s.gamesPlayed || 0, toi: s.timeOnIcePerGame || 0, tot: {},
+        };
+        CATS.forEach(c => { p.tot[c.key] = Number((c.src === 'summary' ? s : r)[c.field]) || 0; });
+        return p;
+      });
+      if (!state.players.length && $('season').selectedIndex === 0 && gameType === '2') {
+        // Brand-new season with no games yet: fall back to last season
+        $('season').selectedIndex = 1;
+        return load();
+      }
+      setStatus(typeof SITE_DATA !== 'undefined'
+        ? `${state.players.length} skaters. NHL stats updated ${updated.toLocaleString()}.`
+        : `Loaded ${state.players.length} skaters, ${updated.toLocaleString()}${NHL_FETCH.via || ''}.`);
+      render();
+    } catch (e) {
+      setStatus('Could not load NHL stats (' + e.message + '). ' + (typeof SITE_DATA !== 'undefined' ? '' : typeof NHL_FETCH !== 'undefined' && NHL_FETCH.help || 'Press Refresh to try again.'), true);
+    }
+  }
+
+  // "ANA,MIN" for traded players: show the current (last) team
+  const lastTeam = t => (t || '').split(',').pop();
+  const fmtToi = s => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`;
+  function setStatus(msg, err) { $('status').textContent = msg; $('status').className = 'status' + (err ? ' err' : ''); }
+
+  function compute() {
+    const cats = CATS.filter(c => enabled.has(c.key));
+    const pos = $('pos').value;
+    const minGp = Math.max(1, +$('minGp').value || 1);
+    const inPos = p => !pos || (pos === 'F' ? p.pos !== 'D' : p.pos === pos);
+    const list = state.players.filter(p => p.gp > 0 && inPos(p));
+    list.forEach(p => { p.pg = {}; cats.forEach(c => { p.pg[c.key] = p.tot[c.key] / p.gp; }); });
+
+    // Mean / SD from the ranked pool only, so 1-game samples don't skew the scale
+    const pool = list.filter(p => p.gp >= minGp);
+    const base = pool.length > 1 ? pool : list;
+    const dist = {};
+    cats.forEach(c => {
+      const v = base.map(p => p.pg[c.key]);
+      const mean = v.reduce((a, b) => a + b, 0) / (v.length || 1);
+      const sd = Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / (v.length || 1));
+      dist[c.key] = { mean, sd };
+    });
+    list.forEach(p => {
+      p.z = {};
+      p.score = 0;
+      cats.forEach(c => {
+        const d = dist[c.key];
+        p.z[c.key] = d.sd ? (p.pg[c.key] - d.mean) / d.sd : 0;
+        p.score += p.z[c.key];
+      });
+      p.rank = null;
+    });
+    pool.slice().sort((a, b) => b.score - a.score).forEach((p, i) => { p.rank = i + 1; });
+    return { list, cats };
+  }
+
+  function render() {
+    const { list, cats } = compute();
+    const view = $('view').value;
+    const q = $('q').value.trim().toLowerCase();
+    const cols = [
+      { key: 'rank', label: 'Rank', get: p => p.rank ?? Infinity, cls: 'rank', fmt: p => p.rank ?? '<span class="dim">–</span>' },
+      { key: 'name', label: 'Player', l: true, get: p => p.name, fmt: p => esc(p.name) },
+      { key: 'team', label: 'Team', l: true, get: p => p.team, fmt: p => esc(p.team) },
+      { key: 'pos', label: 'Pos', l: true, get: p => p.pos, fmt: p => p.pos },
+      { key: 'gp', label: 'GP', get: p => p.gp, fmt: p => p.gp },
+      { key: 'toi', label: 'TOI/GP', get: p => p.toi, fmt: p => fmtToi(p.toi) },
+      { key: 'score', label: 'Score/GP', cls: 'score', get: p => p.score, fmt: p => signed(p.score) },
+      ...cats.map((c, i) => ({
+        key: 'c_' + c.key, label: c.label, grp: i === 0,
+        get: p => view === 'tot' ? p.tot[c.key] : view === 'z' ? p.z[c.key] : p.pg[c.key],
+        fmt: p => view === 'tot' ? p.tot[c.key] : view === 'z' ? signed(p.z[c.key]) : p.pg[c.key].toFixed(2),
+      })),
+    ];
+    if (!cols.some(c => c.key === state.sortKey)) { state.sortKey = 'rank'; state.sortDir = 1; }
+    const sc = cols.find(c => c.key === state.sortKey);
+    const rows = list
+      .filter(p => !q || p.name.toLowerCase().includes(q) || p.team.toLowerCase().includes(q))
+      .sort((a, b) => {
+        const x = sc.get(a), y = sc.get(b);
+        const cmp = typeof x === 'string' ? x.localeCompare(y) : x - y;
+        return cmp * state.sortDir || b.score - a.score;
+      });
+
+    $('tbl').tHead.innerHTML = '<tr>' + cols.map(c =>
+      `<th data-k="${c.key}" class="${c.l ? 'l' : ''} ${c.grp ? 'grp' : ''} ${c.key === state.sortKey ? 'sorted' : ''}">${c.label}${c.key === state.sortKey ? (state.sortDir < 0 ? ' ▼' : ' ▲') : ''}</th>`
+    ).join('') + '</tr>';
+    $('tbl').tBodies[0].innerHTML = rows.map(p => '<tr>' + cols.map(c =>
+      `<td class="${c.l ? 'l' : ''} ${c.cls || ''} ${c.grp ? 'grp' : ''}">${c.fmt(p)}</td>`
+    ).join('') + '</tr>').join('');
+  }
+
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+  const signed = v => `<span class="${v > 0 ? 'pos' : v < 0 ? 'neg' : ''}">${v > 0 ? '+' : ''}${v.toFixed(2)}</span>`;
+
+  $('tbl').tHead.addEventListener('click', e => {
+    const th = e.target.closest('th'); if (!th) return;
+    const k = th.dataset.k;
+    if (state.sortKey === k) state.sortDir *= -1;
+    else { state.sortKey = k; state.sortDir = ['name', 'team', 'pos', 'rank'].includes(k) ? 1 : -1; }
+    render();
+  });
+  $('cats').addEventListener('change', e => {
+    e.target.checked ? enabled.add(e.target.value) : enabled.delete(e.target.value);
+    savePrefs(); render();
+  });
+  ['pos', 'minGp', 'view'].forEach(id => $(id).addEventListener('change', () => { savePrefs(); render(); }));
+  $('q').addEventListener('input', render);
+  ['season', 'gameType'].forEach(id => $(id).addEventListener('change', load));
+  $('reload').addEventListener('click', load);
+
+  load();
+})();
+</script>
+</body>
+</html>
