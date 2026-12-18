@@ -344,7 +344,7 @@ const SITE_DATA = 'data/';
         lastTeams: new Set(file.players.map(p => lastName(p.name) + '|' + (YAHOO_TEAMS[p.team] || p.team))),
         owners: new Map(file.players.map(p => [normName(p.name), p])),
       };
-      $('yahooStatus').textContent = `Yahoo: ${file.league}, ${file.players.length} rostered players, checked ${new Date(file.updated).toLocaleString()}. Everyone else is marked FA.`;
+      $('yahooStatus').textContent = `Yahoo: ${file.players.length} rostered players, checked ${new Date(file.updated).toLocaleString()}. Everyone else is marked FA.`;
       render();
     } catch (e) { $('yahooStatus').textContent = 'Could not load Yahoo rosters (' + e.message + ').'; }
   }
@@ -476,8 +476,8 @@ const SITE_DATA = 'data/';
     const cols = [
       { key: 'rank', label: 'GP Rank', title: 'Rank by per-game value', get: p => p.rank ?? Infinity, cls: 'rank', fmt: p => p.rank ?? dash },
       { key: 'name', label: 'Player', l: true, get: p => p.name, fmt: p => esc(p.name) },
-      ...(state.yahoo ? [{ key: 'fa', label: 'Yahoo', l: true, title: 'FA = not on a roster in your Yahoo league', get: p => (p.fa ? '' : p.owner ? (p.owner.mine ? ' ' : p.owner.owner) : '~'),
-        fmt: p => (p.fa ? '<span class="fa">FA</span>' : p.owner ? (p.owner.mine ? '<b>Mine</b>' : `<span class="dim">${esc(p.owner.owner)}</span>`) : '') }] : []),
+      ...(state.yahoo ? [{ key: 'fa', label: 'Yahoo', l: true, title: 'FA = not on a roster in your Yahoo league', get: p => (p.fa ? 0 : p.owner && p.owner.mine ? 1 : 2),
+        fmt: p => (p.fa ? '<span class="fa">FA</span>' : p.owner && p.owner.mine ? '<b>Mine</b>' : '<span class="dim">Taken</span>') }] : []),
       { key: 'team', label: 'Team', l: true, get: p => p.team, fmt: p => esc(p.team) },
       ...(goalie ? [] : [{ key: 'pos', label: 'Pos', l: true, get: p => p.pos, fmt: p => p.pos }]),
       ...(state.schedule ? [

@@ -77,21 +77,21 @@ export async function saveYahoo(env, writeIfChanged) {
   const game = merge((await get(token, 'game/nhl')).game);
   const league = `${game.game_key}.l.${leagueId}`;
   const data = (await get(token, `league/${league}/teams/roster`)).league;
-  const leagueInfo = merge(data[0]);
-  const teams = [], players = [];
+  // The repo is public, so only player names and which ones are yours are saved: no team or manager names
+  const players = [];
   items(data[1].teams).forEach(t => {
     const info = merge(t.team[0]);
     const roster = t.team.slice(1).map(merge).find(o => o.roster);
-    const team = { name: info.name, mine: !!info.is_owned_by_current_login };
-    teams.push(team);
+    const mine = !!info.is_owned_by_current_login;
     items(roster && roster.roster['0'] && roster.roster['0'].players).forEach(p => {
       const pi = merge(p.player[0]);
       players.push({
         name: pi.name && pi.name.full, team: (pi.editorial_team_abbr || '').toUpperCase(),
-        pos: pi.display_position, owner: team.name, mine: team.mine,
+        pos: pi.display_position, mine,
       });
     });
   });
   if (!players.length) throw new Error('Yahoo returned no rostered players');
-  await writeIfChanged('data/yahoo.json', 'players', { league: leagueInfo.name, teams, players });
+  players.sort((a, b) => a.name.localeCompare(b.name)); // no roster order either
+  await writeIfChanged('data/yahoo.json', 'players', { players });
 }
