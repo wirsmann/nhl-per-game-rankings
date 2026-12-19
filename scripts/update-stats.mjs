@@ -127,9 +127,9 @@ for (const kind of Object.keys(KINDS)) {
   const regular = await save(kind, `${current}-2`, seasonExp(current, 2));
   await save(kind, `${current}-3`, seasonExp(current, 3));
 
-  // Hot players: regular-season totals over the last 7, 14 and 30 days
+  // Hot players: regular-season totals over the last 7, 14, 30, 45 and 60 days
   const teams = new Map(regular.map(p => [p.playerId, p.teamAbbrevs]));
-  for (const days of [7, 14, 30]) {
+  for (const days of [7, 14, 30, 45, 60]) {
     const start = new Date(Date.now() - (days - 1) * 864e5);
     const exp = `gameDate<="${isoDate(new Date())} 23:59:59" and gameDate>="${isoDate(start)}" and gameTypeId=2`;
     await save(kind, `recent-${days}`, exp, true, teams);

@@ -64,6 +64,7 @@
   <label>Timeframe <select id="span">
     <option value="season">Full season</option><option value="7">Last 7 days</option>
     <option value="14">Last 14 days</option><option value="30">Last 30 days</option>
+    <option value="45">Last 45 days</option><option value="60">Last 60 days</option>
   </select></label>
   <label>Season <select id="season"></select></label>
   <label>Games <select id="gameType"><option value="2">Regular season</option><option value="3">Playoffs</option></select></label>
@@ -128,7 +129,7 @@ const SITE_DATA = 'data/';
   const API = 'https://api.nhle.com/stats/rest/en/';
   const PAGE = 100; // the NHL API refuses bigger pages
   // Suggested "min GP to rank" for each timeframe
-  const MIN_GP = { skater: { season: 5, 30: 5, 14: 3, 7: 2 }, goalie: { season: 10, 30: 4, 14: 3, 7: 2 } };
+  const MIN_GP = { skater: { season: 5, 60: 5, 45: 5, 30: 5, 14: 3, 7: 2 }, goalie: { season: 10, 60: 6, 45: 5, 30: 4, 14: 3, 7: 2 } };
   const defaultMinGp = () => MIN_GP[$('kind').value][$('span').value];
   const AUTO_SHARE = 0.25; // auto "min GP" = 25% of the games teams have played
   const $ = id => document.getElementById(id);
