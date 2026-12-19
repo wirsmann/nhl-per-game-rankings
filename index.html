@@ -286,16 +286,103 @@ const SITE_DATA = 'data/';
 
   // ---------- My week vs every team (Yahoo API data saved by the hourly job) ----------
   async function loadWeeks() {
-    if (typeof SITE_DATA === 'undefined') return;
+    const viaHelper = () => { $('h2h').hidden = false; $('h2hBody').innerHTML = '<p><button id="h2hLoad">Load this week\'s matchups</button> <span class="dim">Reads your league\'s matchup pages through the Yahoo helper.</span></p>'; };
+    if (typeof SITE_DATA === 'undefined') return viaHelper();
     try {
       const res = await fetch(`${SITE_DATA}yahoo-weeks.json`, { cache: 'no-cache' });
-      if (!res.ok) return;
+      if (!res.ok) return viaHelper();
       state.weeks = await res.json();
       $('h2h').hidden = false;
       $('h2hWeek').innerHTML = state.weeks.weeks.map((w, i) => `<option value="${i}">${i === 0 ? 'This week' : 'Last week'} (week ${w.week})</option>`).join('');
       renderWeeks();
     } catch (e) { /* panel stays hidden */ }
   }
+  // ---------- Same comparison through the Tampermonkey helper (until the Yahoo API is approved) ----------
+  // Reads this week's matchup pages from your league; team names stay in this browser
+  const LOWER_BETTER = new Set(['GAA', 'GA', 'L']);
+  const CAT_NAMES = new Set(['G', 'A', 'P', 'PTS', '+/-', 'PIM', 'PPG', 'PPA', 'PPP', 'SHG', 'SHA', 'SHP', 'GWG', 'GTG', 'SOG', 'SH%',
+    'FW', 'FL', 'FOW', 'HIT', 'BLK', 'TK', 'GA', 'GAA', 'SV', 'SA', 'SV%', 'SHO', 'W', 'L', 'GS', 'TOI/G']);
+  const cellText = el => (el ? el.textContent : '').replace(/\s+/g, ' ').trim();
+  const isStat = t => /^[-+]?(\d+(\.\d+)?|\.\d+)%?$/.test(t.replace(/,/g, ''));
+
+  // Category totals for the two teams on one matchup page, whichever way Yahoo lays the table out
+  function parseMatchup(html, lid) {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const teamRe = new RegExp(`/hockey/${lid}/(\\d+)/?$`);
+    const teamOf = el => { const a = el && [...el.querySelectorAll('a[href]')].find(x => teamRe.test(x.getAttribute('href'))); return a ? { tid: a.getAttribute('href').match(teamRe)[1], name: cellText(a) } : null; };
+    for (const table of doc.querySelectorAll('table')) {
+      const rows = [...table.querySelectorAll('tr')];
+      // Layout 1: categories across the top, one row per team
+      const head = rows.find(r => [...r.children].filter(c => CAT_NAMES.has(cellText(c))).length >= 3);
+      if (head) {
+        const cols = [...head.children].map(c => cellText(c));
+        const teams = rows.filter(r => r !== head && teamOf(r)).map(r => {
+          const cells = [...r.children].map(cellText), stats = {};
+          cols.forEach((name, i) => { if (CAT_NAMES.has(name) && isStat(cells[i] || '')) stats[name] = cells[i]; });
+          return { ...teamOf(r), stats };
+        }).filter(t => Object.keys(t.stats).length >= 3);
+        if (teams.length === 2) return { cats: cols.filter(c => CAT_NAMES.has(c)), teams };
+      }
+      // Layout 2: one row per category: team 1 value | category | team 2 value
+      const catRows = rows.map(r => [...r.children].map(cellText)).filter(c => c.length >= 3 && CAT_NAMES.has(c[Math.floor(c.length / 2)]) && isStat(c[0]) && isStat(c[c.length - 1]));
+      if (catRows.length >= 3) {
+        const links = [...doc.querySelectorAll('a[href]')].filter(a => teamRe.test(a.getAttribute('href')) && cellText(a));
+        const ids = [...new Map(links.map(a => [a.getAttribute('href').match(teamRe)[1], cellText(a)])).entries()].slice(0, 2);
+        if (ids.length === 2) {
+          const stats = [{}, {}];
+          catRows.forEach(c => { const name = c[Math.floor(c.length / 2)]; stats[0][name] = c[0]; stats[1][name] = c[c.length - 1]; });
+          return { cats: catRows.map(c => c[Math.floor(c.length / 2)]), teams: ids.map(([tid, name], i) => ({ tid, name, stats: stats[i] })) };
+        }
+      }
+    }
+    return null;
+  }
+
+  async function loadMatchupsViaHelper() {
+    const lid = leagueId();
+    const fetcher = lid && await yahooFetcher();
+    if (!fetcher) { $('h2hBody').innerHTML = '<p class="dim">Load your Yahoo league above first (needs the Yahoo helper script).</p>'; return; }
+    $('h2hBody').innerHTML = '<p class="busy">Reading this week\'s matchups…</p>';
+    const debug = { links: 0, pages: [] };
+    try {
+      const home = await fetcher(`https://hockey.fantasysports.yahoo.com/hockey/${lid}`);
+      const doc = new DOMParser().parseFromString(home.text || '', 'text/html');
+      const pairs = new Map();
+      doc.querySelectorAll('a[href*="matchup"]').forEach(a => {
+        const u = new URL(a.getAttribute('href'), 'https://hockey.fantasysports.yahoo.com/');
+        const m1 = u.searchParams.get('mid1'), m2 = u.searchParams.get('mid2');
+        if (m1 && m2 && !pairs.has([m1, m2].sort().join('-'))) pairs.set([m1, m2].sort().join('-'), u.href);
+      });
+      debug.links = pairs.size;
+      const mine = await myTeamId(fetcher, lid);
+      const teams = [];
+      let cats = null, week = null;
+      for (const url of pairs.values()) {
+        const res = await fetcher(url);
+        const parsed = parseMatchup(res.text || '', lid);
+        if (!parsed) { debug.pages.push(outline(res.text || '')); continue; }
+        cats = cats || parsed.cats;
+        week = week || new URL(url).searchParams.get('week');
+        const [a, b] = parsed.teams;
+        teams.push({ n: +a.tid, name: a.name, mine: a.tid === mine, stats: a.stats, opp: +b.tid },
+                   { n: +b.tid, name: b.name, mine: b.tid === mine, stats: b.stats, opp: +a.tid });
+      }
+      if (!teams.length || !cats) throw new Error('layout');
+      state.weeks = { cats: cats.map(c => ({ id: c, name: c, higherBetter: !LOWER_BETTER.has(c) })), weeks: [{ week: week || '?', teams: teams.sort((x, y) => x.n - y.n) }] };
+      $('h2hWeek').innerHTML = `<option value="0">This week${week ? ` (week ${week})` : ''}</option>`;
+      renderWeeks();
+    } catch (e) {
+      // Show what the pages looked like, so the parser can be fixed
+      state.h2hDebug = JSON.stringify({ error: e.message, ...debug }).slice(0, 20000);
+      $('h2hBody').innerHTML = `<p>Couldn't read the matchup pages (${esc(e.message)}). <button id="h2hCopy" class="ghost">Copy page details for Claude</button></p>`;
+    }
+  }
+  // A short outline of a page's tables (first rows only) for fixing the parser
+  function outline(html) {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    return [...doc.querySelectorAll('table')].slice(0, 6).map(t => [...t.querySelectorAll('tr')].slice(0, 4).map(r => [...r.children].map(c => cellText(c).slice(0, 25))));
+  }
+
   const statNum = v => { const n = parseFloat(String(v ?? '').replace(/,/g, '')); return Number.isFinite(n) ? n : null; };
   function renderWeeks() {
     const data = state.weeks; if (!data) return;
@@ -321,8 +408,8 @@ const SITE_DATA = 'data/';
     }).sort((a, b) => (b.w - b.l) - (a.w - a.l));
     $('h2hBody').innerHTML = `<p><b>You'd go ${beat}-${lost}-${tied} against the league this week.</b> <span class="dim">Green = you win that category against them, red = you lose it.</span></p>
       <div class="wrap h2hwrap"><table><thead><tr><th class="l">Team</th><th>Cats</th><th>Result</th>${cats.map(c => `<th title="${c.higherBetter ? 'Higher' : 'Lower'} is better">${esc(c.name)}</th>`).join('')}</tr></thead><tbody>
-      <tr class="me"><td class="l"><b>You (team ${me.n})</b></td><td></td><td></td>${cats.map(c => `<td><b>${esc(me.stats[c.id] ?? '')}</b></td>`).join('')}</tr>
-      ${rows.map(r => `<tr><td class="l">Team ${r.t.n}${r.t.n === me.opp ? ' <span class="fa">your opponent</span>' : ''}</td><td>${r.w}-${r.l}-${r.d}</td><td class="${r.res === 'W' ? 'win' : r.res === 'L' ? 'loss' : 'tie'}"><b>${r.res}</b></td>${r.html}</tr>`).join('')}
+      <tr class="me"><td class="l"><b>You${me.name ? ` (${esc(me.name)})` : ''}</b></td><td></td><td></td>${cats.map(c => `<td><b>${esc(me.stats[c.id] ?? '')}</b></td>`).join('')}</tr>
+      ${rows.map(r => `<tr><td class="l">${r.t.name ? esc(r.t.name) : `Team ${r.t.n}`}${r.t.n === me.opp ? ' <span class="fa">your opponent</span>' : ''}</td><td>${r.w}-${r.l}-${r.d}</td><td class="${r.res === 'W' ? 'win' : r.res === 'L' ? 'loss' : 'tie'}"><b>${r.res}</b></td>${r.html}</tr>`).join('')}
       </tbody></table></div>`;
   }
 
@@ -483,7 +570,7 @@ const SITE_DATA = 'data/';
   }
 
   // Finds your team: from a pasted team URL, or the "My Team" link on the league page
-  async function myTeamNames(fetcher, lid) {
+  async function myTeamId(fetcher, lid) {
     let tid = teamIdTyped();
     if (!tid) {
       const res = await fetcher(`https://hockey.fantasysports.yahoo.com/hockey/${lid}`);
@@ -492,6 +579,10 @@ const SITE_DATA = 'data/';
       const link = [...doc.querySelectorAll('a[href]')].find(a => re.test(a.getAttribute('href')) && /my\s*team/i.test(a.textContent));
       tid = link && link.getAttribute('href').match(re)[1];
     }
+    return tid || null;
+  }
+  async function myTeamNames(fetcher, lid) {
+    const tid = await myTeamId(fetcher, lid);
     if (!tid) return null;
     const res = await fetcher(`https://hockey.fantasysports.yahoo.com/hockey/${lid}/${tid}`);
     return yahooPlayerLinks(res.text || '').map(a => normName(a.textContent.trim()));
@@ -767,6 +858,10 @@ const SITE_DATA = 'data/';
   });
 
   $('h2hWeek').addEventListener('change', renderWeeks);
+  $('h2h').addEventListener('click', e => {
+    if (e.target.id === 'h2hLoad') loadMatchupsViaHelper();
+    if (e.target.id === 'h2hCopy') navigator.clipboard.writeText(state.h2hDebug || '').then(() => { e.target.textContent = 'Copied. Paste it to Claude.'; });
+  });
 
   load();
   loadAdds();
