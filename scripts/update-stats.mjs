@@ -1,6 +1,7 @@
 // Saves NHL stats for the rankings page:
 //   data/<season>-<gameType>.json and data/recent-<days>.json        skaters
 //   data/goalies-<season>-<gameType>.json and goalies-recent-<days>   goalies
+//   data/yahoo-adds.json                                              Yahoo's most-added players, today and yesterday
 //   data/injuries.json                                                injuries and expected returns (ESPN)
 //   data/schedule.json                                                games per team, this week and next
 //   data/yahoo.json                                                   your Yahoo league's rosters (scripts/yahoo.mjs)
@@ -113,10 +114,42 @@ async function saveInjuries() {
   await writeIfChanged('data/injuries.json', 'players', { players });
 }
 
+// Yahoo's public "most added" list (adds across all Yahoo leagues) for today and yesterday
+async function saveYahooAdds() {
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+  const yesterday = isoDate(new Date(Date.parse(today + 'T12:00:00Z') - 864e5));
+  const byName = new Map();
+  for (const [day, key] of [[today, 'today'], [yesterday, 'yesterday']]) {
+    const res = await fetch(`https://hockey.fantasysports.yahoo.com/hockey/buzzindex?sort=BI_A&src=combined&bimtab=ALL&trendtab=O&pos=ALL&date=${day}`,
+      { headers: { 'User-Agent': 'Mozilla/5.0' } });
+    if (!res.ok) throw new Error(`Yahoo trends: HTTP ${res.status}`);
+    const html = await res.text();
+    const body = html.slice(html.indexOf('<tbody'));
+    for (const row of body.split(/<tr[\s>]/).slice(1)) {
+      const name = (row.match(/class="Nowrap name[^>]*>([^<]+)</) || [])[1];
+      const teamPos = (row.match(/class="Fz-xxs">([^<]+)</) || [])[1];
+      if (!name || !teamPos) continue;
+      // Cells after the player: % Ros, % Start, Drops, Adds, Trades, Total
+      const cells = [...row.matchAll(/<td[^>]*>\s*<div[^>]*>([^<]*)<\/div>\s*<\/td>/g)].map(m => m[1].trim());
+      const adds = parseInt((cells[3] || '').replace(/,/g, ''), 10);
+      if (!Number.isFinite(adds)) continue;
+      const [team, pos] = teamPos.split(' - ').map(x => x.trim());
+      const key2 = name.trim();
+      const p = byName.get(key2) || { name: key2, team, pos, ros: parseInt(cells[0], 10) || null, today: 0, yesterday: 0 };
+      p[key] = adds;
+      byName.set(key2, p);
+    }
+  }
+  const players = [...byName.values()].sort((a, b) => (b.today + b.yesterday) - (a.today + a.yesterday));
+  if (!players.length) throw new Error('Yahoo trends page had no players');
+  await writeIfChanged('data/yahoo-adds.json', 'players', { today, players });
+}
+
 const exists = f => access(f).then(() => true, () => false);
 
 await mkdir('data', { recursive: true });
 await saveSchedule();
+try { await saveYahooAdds(); } catch (e) { console.log(`::warning title=Yahoo trends::${e.message.replace(/\s+/g, ' ')}`); }
 try { await saveInjuries(); } catch (e) { console.log(`::warning title=Injuries::${e.message.replace(/\s+/g, ' ')}`); }
 // Yahoo league rosters (free agents); a Yahoo problem shouldn't stop the NHL stats update
 // (shown as a warning on the run, not a failure, so a Yahoo outage doesn't send an email every hour)

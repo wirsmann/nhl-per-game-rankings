@@ -51,6 +51,11 @@
   .controls label.inline { flex-direction: row; align-items: center; gap: 4px; color: var(--text); font-size: 13px; }
   .inj { display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 11px; font-weight: 700; background: color-mix(in srgb, var(--bad) 16%, transparent); color: var(--bad); cursor: help; }
   .inj.dtd { background: color-mix(in srgb, #c98a00 20%, transparent); color: #b07800; }
+  .picks { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 24px 12px; }
+  .picks-head { width: 100%; font-weight: 600; font-size: 13px; }
+  .pick { text-align: left; background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 13px; line-height: 1.35; }
+  .pick:hover { border-color: var(--accent); }
+  .pick .why { color: var(--muted); font-size: 12px; }
 </style>
 </head>
 <body>
@@ -87,6 +92,7 @@
   <span id="yahooStatus" class="dim"></span>
 </div>
 <div class="status" id="status">Loading…</div>
+<div class="picks" id="picks"></div>
 <div class="wrap"><table id="tbl"><thead></thead><tbody></tbody></table></div>
 <script>
 const SITE_DATA = 'data/';
@@ -232,6 +238,44 @@ const SITE_DATA = 'data/';
     return { rows, updated: new Date() };
   }
 
+  const toPlayers = (rows, def) => rows.map(s => {
+    const p = {
+      id: s.playerId, name: s[def.nameField], team: lastTeam(s.teamAbbrevs),
+      pos: s.positionCode || 'G', gp: s.gamesPlayed || 0, toi: s.timeOnIcePerGame || 0,
+      gs: s.gamesStarted || 0, tot: {},
+    };
+    def.cats.forEach(c => { p.tot[c.key] = Number(s[c.field]) || 0; });
+    return p;
+  });
+
+  // Last-14-days stats, for the form score, hot/cold trend and suggested pickups
+  async function loadForm(k, season, gameType) {
+    try {
+      const { rows } = await getRows(k, '14', season, gameType);
+      if ($('kind').value !== k) return;
+      state.formPlayers = toPlayers(rows, KINDS[k]);
+      render();
+    } catch (e) { /* form columns just stay hidden */ }
+  }
+
+  // Yahoo's most-added players across all leagues (saved by the hourly job)
+  async function loadAdds() {
+    if (typeof SITE_DATA === 'undefined') return;
+    try {
+      const res = await fetch(`${SITE_DATA}yahoo-adds.json`, { cache: 'no-cache' });
+      if (!res.ok) return;
+      const byName = new Map(), byLastTeam = new Map();
+      (await res.json()).players.forEach(p => {
+        byName.set(normName(p.name), p);
+        const t = (p.team || '').toUpperCase();
+        byLastTeam.set(lastName(p.name) + '|' + (YAHOO_TEAMS[t] || t), p);
+      });
+      state.adds = { byName, byLastTeam };
+      render();
+    } catch (e) { /* adds column just stays hidden */ }
+  }
+  const addsOf = p => state.adds && (state.adds.byName.get(normName(p.name)) || state.adds.byLastTeam.get(lastName(p.name) + '|' + p.team)) || null;
+
   async function load() {
     const k = $('kind').value, span = $('span').value, recent = span !== 'season';
     const season = $('season').value, gameType = $('gameType').value;
@@ -240,15 +284,9 @@ const SITE_DATA = 'data/';
     try {
       const { rows, updated } = await getRows(k, span, season, gameType);
       const def = KINDS[k];
-      state.players = rows.map(s => {
-        const p = {
-          id: s.playerId, name: s[def.nameField], team: lastTeam(s.teamAbbrevs),
-          pos: s.positionCode || 'G', gp: s.gamesPlayed || 0, toi: s.timeOnIcePerGame || 0,
-          gs: s.gamesStarted || 0, tot: {},
-        };
-        def.cats.forEach(c => { p.tot[c.key] = Number(s[c.field]) || 0; });
-        return p;
-      });
+      state.players = toPlayers(rows, def);
+      state.formPlayers = null;
+      if (span === '14') state.formPlayers = state.players; else loadForm(k, season, gameType);
       if (!recent && !state.players.length && $('season').selectedIndex === 0 && gameType === '2') {
         // Brand-new season with no games yet: fall back to last season
         $('season').selectedIndex = 1;
@@ -535,18 +573,56 @@ const SITE_DATA = 'data/';
     const pool = list.filter(p => p.gp >= minGp);
     pool.slice().sort((a, b) => b.score - a.score).forEach((p, i) => { p.rank = i + 1; });
     pool.slice().sort((a, b) => b.tscore - a.tscore).forEach((p, i) => { p.trank = i + 1; });
+    // Form: the same scoring over the last 14 days only (2+ games to count)
+    const form = new Map();
+    if (state.formPlayers) {
+      const fl = state.formPlayers.filter(p => p.gp > 0 && inPos(p));
+      fl.forEach(p => { p.pg = {}; cats.forEach(c => { p.pg[c.key] = c.rate ? p.tot[c.key] : p.tot[c.key] / p.gp; }); });
+      const fpool = fl.filter(p => p.gp >= 2);
+      zScores(fl, fpool.length > 1 ? fpool : fl, cats, (p, c) => p.pg[c.key]).forEach((r, i) => form.set(fl[i].id, { score: r.score, gp: fl[i].gp }));
+    }
     list.forEach(p => {
+      p.form = state.formPlayers ? form.get(p.id) || null : undefined;
+      p.adds = addsOf(p);
       p.games = gamesFor(p.team);
       p.fa = state.yahoo ? !isTaken(p) : null;
       p.owner = state.yahoo ? state.yahoo.owners.get(normName(p.name)) : null;
       p.inj = injuryOf(p);
     });
-    return { list, cats };
+    return { list, cats, minGp };
   }
+
+  // Suggested pickups: healthy free agents playing well lately, with season value and games this week as tie-breakers
+  const TREND = 3; // form vs season score gap that counts as hot / cold
+  function renderPicks(list, minGp) {
+    const box = $('picks');
+    if (!state.formPlayers) { box.innerHTML = ''; return; }
+    const picks = list
+      .filter(p => p.form && p.form.gp >= 3 && p.gp >= Math.min(minGp, 5))
+      .filter(p => !p.inj || p.inj.status === 'DTD')
+      .filter(p => (state.yahoo ? p.fa : true))
+      .map(p => {
+        const adds = p.adds ? p.adds.today + p.adds.yesterday : 0;
+        return { p, adds, value: 0.6 * p.form.score + 0.4 * p.score + 0.4 * (p.games ? p.games.left : 0) + (adds >= 500 ? 1 : 0) };
+      })
+      .sort((a, b) => b.value - a.value).slice(0, 8);
+    const who = state.yahoo ? 'free agents' : 'players (load your Yahoo league to see only free agents)';
+    box.innerHTML = `<div class="picks-head">Suggested pickups <span class="dim">: ${who}, by last-14-days form, per-game value and games left this week</span></div>`
+      + picks.map(({ p, adds }) => {
+        const why = [`L14 ${signedText(p.form.score)}`, `season ${signedText(p.score)}`];
+        if (p.games) why.push(`${p.games.left} G left`);
+        if (adds) why.push(`${adds.toLocaleString()} Yahoo adds`);
+        if (p.inj) why.push('DTD');
+        const hot = p.form.score - p.score >= TREND ? ' 🔥' : '';
+        return `<button class="pick" data-name="${esc(p.name)}"><b>${esc(p.name)}</b>${hot} <span class="dim">${esc(p.team)} ${p.pos}</span><br><span class="why">${why.join(' · ')}</span></button>`;
+      }).join('');
+  }
+  const signedText = v => (v > 0 ? '+' : '') + v.toFixed(1);
 
   function render() {
     if (!state.players.length) return;
-    const { list, cats } = compute();
+    const { list, cats, minGp } = compute();
+    renderPicks(list, minGp);
     const view = $('view').value, own = $('own').value, inj = $('inj').value;
     const goalie = $('kind').value === 'goalie';
     const q = $('q').value.trim().toLowerCase();
@@ -572,6 +648,12 @@ const SITE_DATA = 'data/';
         ? { key: 'gs', label: 'GS', title: 'Games started', get: p => p.gs, fmt: p => p.gs }
         : { key: 'toi', label: 'TOI/GP', get: p => p.toi, fmt: p => fmtToi(p.toi) },
       { key: 'score', label: 'Score/GP', title: 'Sum of per-game z-scores', cls: 'score', get: p => p.score, fmt: p => signed(p.score) },
+      ...(state.formPlayers ? [{ key: 'form', label: 'L14', title: 'Per-game score over the last 14 days. 🔥 = playing well above his per-game score here, 🧊 = well below',
+        get: p => (p.form ? p.form.score : -Infinity),
+        fmt: p => (p.form ? signed(p.form.score) + (p.form.score - p.score >= TREND ? ' 🔥' : p.form.score - p.score <= -TREND ? ' 🧊' : '') : '<span class="dim">–</span>') }] : []),
+      ...(state.adds ? [{ key: 'adds', label: 'Adds', title: "Adds across all Yahoo leagues, today + yesterday (Yahoo's most-added list)",
+        get: p => (p.adds ? p.adds.today + p.adds.yesterday : 0),
+        fmt: p => (p.adds ? `<span title="Today ${p.adds.today.toLocaleString()}, yesterday ${p.adds.yesterday.toLocaleString()}, ${p.adds.ros ?? '?'}% rostered">${(p.adds.today + p.adds.yesterday).toLocaleString()}</span>` : '') }] : []),
       { key: 'trank', label: `${totLabel} Rank`, title: 'Rank by totals, so games played count', grp: true, get: p => p.trank ?? Infinity, fmt: p => p.trank ?? dash },
       { key: 'tscore', label: `${totLabel} Score`, title: 'Sum of z-scores of the totals', get: p => p.tscore, fmt: p => signed(p.tscore) },
       ...cats.map((c, i) => ({
@@ -629,7 +711,13 @@ const SITE_DATA = 'data/';
   $('yahooLoad').addEventListener('click', () => { savePrefs(); loadYahoo(true); });
   $('league').addEventListener('keydown', e => { if (e.key === 'Enter') { savePrefs(); loadYahoo(true); } });
 
+  $('picks').addEventListener('click', e => {
+    const b = e.target.closest('.pick'); if (!b) return;
+    $('q').value = b.dataset.name; render();
+  });
+
   load();
+  loadAdds();
   loadSchedule();
   loadInjuries();
   if (leagueId() || typeof SITE_DATA !== 'undefined') loadYahoo(false);
