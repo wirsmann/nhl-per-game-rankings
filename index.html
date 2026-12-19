@@ -81,7 +81,7 @@
   <button id="reload">Refresh</button>
 </div>
 <div class="yahoo">
-  <label>Yahoo league <input type="text" id="league" placeholder="League URL or ID, e.g. 12345" size="34"></label>
+  <label>Yahoo league <input type="text" id="league" placeholder="Your team page URL, or league ID" size="34"></label>
   <button id="yahooLoad" class="ghost">Load free agents</button>
   <span id="yahooStatus" class="dim"></span>
 </div>
@@ -304,24 +304,42 @@ const SITE_DATA = 'data/';
 
   // ---------- Injuries (ESPN's public injury feed, with expected return dates) ----------
   const ESPN_TEAMS = { LA: 'LAK', NJ: 'NJD', SJ: 'SJS', TB: 'TBL', UTAH: 'UTA' };
+  // The hosted site reads the copy the hourly job saves (same site, so nothing can block it);
+  // otherwise, or if that's missing, ESPN's feed directly
+  async function injuryRows() {
+    if (typeof SITE_DATA !== 'undefined') {
+      try {
+        const res = await fetch(`${SITE_DATA}injuries.json`, { cache: 'no-cache' });
+        if (res.ok) return (await res.json()).players;
+      } catch (e) { /* fall back to ESPN */ }
+    }
+    const res = await fetch('https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/injuries');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return ((await res.json()).injuries || []).flatMap(team => (team.injuries || []).map(i => {
+      const a = i.athlete || {}, d = i.details || {};
+      return {
+        name: a.displayName, last: a.lastName, team: (a.team && a.team.abbreviation) || '',
+        status: (d.fantasyStatus && d.fantasyStatus.abbreviation) || i.status || '',
+        type: d.type || '', detail: d.detail && d.detail !== 'Not Specified' ? d.detail : '',
+        back: d.returnDate || null, comment: (i.shortComment || '').length > 12 ? i.shortComment : '',
+      };
+    }));
+  }
   async function loadInjuries() {
     try {
-      const res = await fetch('https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/injuries', { cache: 'no-cache' });
-      if (!res.ok) return;
       const byName = new Map(), byLastTeam = new Map();
-      ((await res.json()).injuries || []).forEach(team => (team.injuries || []).forEach(i => {
-        const a = i.athlete || {}, d = i.details || {};
-        const t = ((a.team && a.team.abbreviation) || '').toUpperCase();
-        const status = ((d.fantasyStatus && d.fantasyStatus.abbreviation) || i.status || '').replace('Day-To-Day', 'DTD');
-        const note = [d.type, d.detail && d.detail !== 'Not Specified' ? d.detail : ''].filter(Boolean).join(', ');
-        const comment = (i.shortComment || '').length > 12 ? i.shortComment : '';
-        const inj = { status, back: d.returnDate || null, note, comment, date: i.date };
-        byName.set(normName(a.displayName), inj);
-        byLastTeam.set(normName(a.lastName) + '|' + (ESPN_TEAMS[t] || t), inj);
-      }));
+      (await injuryRows()).forEach(r => {
+        const t = (r.team || '').toUpperCase();
+        const inj = { status: r.status.replace('Day-To-Day', 'DTD'), back: r.back, note: [r.type, r.detail].filter(Boolean).join(', '), comment: r.comment };
+        byName.set(normName(r.name), inj);
+        byLastTeam.set(normName(r.last) + '|' + (ESPN_TEAMS[t] || t), inj);
+      });
       state.injuries = { byName, byLastTeam };
       render();
-    } catch (e) { /* the injury column just stays hidden */ }
+    } catch (e) {
+      state.injuryError = e.message;
+      $('status').textContent += ` Injuries couldn't load (${e.message}).`;
+    }
   }
   const injuryOf = p => state.injuries && (state.injuries.byName.get(normName(p.name)) || state.injuries.byLastTeam.get(lastName(p.name) + '|' + p.team)) || null;
   function fmtBack(day) {
@@ -365,6 +383,30 @@ const SITE_DATA = 'data/';
   // Yahoo team abbreviations that differ from NHL.com's
   const YAHOO_TEAMS = { SJ: 'SJS', TB: 'TBL', LA: 'LAK', NJ: 'NJD', MON: 'MTL', WAS: 'WSH', CLS: 'CBJ', NAS: 'NSH', CAL: 'CGY', ARI: 'UTA', UTAH: 'UTA' };
   const leagueId = () => { const m = $('league').value.trim().match(/(?:hockey\/)?(\d{3,})/); return m && m[1]; };
+  // Your team's number, if you pasted your team's URL (…/hockey/<league>/<team>)
+  const teamIdTyped = () => { const m = $('league').value.trim().match(/hockey\/\d+\/(\d+)/); return m && m[1]; };
+
+  // Player-name links on a Yahoo page (news and video links go deeper than /players/<id>/)
+  function yahooPlayerLinks(html) {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    return [...doc.querySelectorAll('a[href*="/nhl/players/"]')].filter(a =>
+      /\/nhl\/players\/\d+\/?(?:[?#].*)?$/.test(a.getAttribute('href') || '') && a.textContent.trim().length > 2 && !/\d/.test(a.textContent));
+  }
+
+  // Finds your team: from a pasted team URL, or the "My Team" link on the league page
+  async function myTeamNames(fetcher, lid) {
+    let tid = teamIdTyped();
+    if (!tid) {
+      const res = await fetcher(`https://hockey.fantasysports.yahoo.com/hockey/${lid}`);
+      const doc = new DOMParser().parseFromString(res.text || '', 'text/html');
+      const re = new RegExp(`/hockey/${lid}/(\\d+)/?$`);
+      const link = [...doc.querySelectorAll('a[href]')].find(a => re.test(a.getAttribute('href')) && /my\s*team/i.test(a.textContent));
+      tid = link && link.getAttribute('href').match(re)[1];
+    }
+    if (!tid) return null;
+    const res = await fetcher(`https://hockey.fantasysports.yahoo.com/hockey/${lid}/${tid}`);
+    return yahooPlayerLinks(res.text || '').map(a => normName(a.textContent.trim()));
+  }
 
   // Hosted site: the hourly job saves your league's rosters with the official Yahoo API
   // Returns false when there's no saved Yahoo data yet, so the Tampermonkey helper can be used instead
@@ -390,7 +432,7 @@ const SITE_DATA = 'data/';
     const lid = leagueId();
     if (!lid) { state.yahoo = null; $('yahooStatus').textContent = ''; render(); return; }
     const cache = JSON.parse(localStorage.getItem('nhlPgYahoo') || 'null');
-    if (!force && cache && cache.lid === lid && Date.now() - cache.at < 30 * 60e3) { useYahoo(cache); return; }
+    if (!force && cache && cache.lid === lid && cache.tid === teamIdTyped() && Date.now() - cache.at < 30 * 60e3) { useYahoo(cache); return; }
     const fetcher = await yahooFetcher();
     if (!fetcher) {
       $('yahooStatus').innerHTML = 'Install the <b>Yahoo helper</b> script in Tampermonkey (nhl-rankings-yahoo-helper.user.js), then reload this page.';
@@ -405,13 +447,10 @@ const SITE_DATA = 'data/';
           const url = `https://hockey.fantasysports.yahoo.com/hockey/${lid}/players?status=T&pos=${pos}&sort=OR&sdir=1&count=${start}`;
           const res = await fetcher(url);
           if (res.status !== 200) throw new Error('Yahoo answered ' + res.status);
-          const doc = new DOMParser().parseFromString(res.text, 'text/html');
           let found = 0;
-          doc.querySelectorAll('a[href*="/nhl/players/"]').forEach(a => {
-            // Only the player-name links (news and video links go deeper than /players/<id>/)
-            if (!/\/nhl\/players\/\d+\/?(?:[?#].*)?$/.test(a.getAttribute('href') || '')) return;
+          yahooPlayerLinks(res.text).forEach(a => {
             const name = a.textContent.trim();
-            if (name.length < 3 || /\d/.test(name) || names.has(normName(name))) return;
+            if (names.has(normName(name))) return;
             names.add(normName(name)); found++;
             const row = a.closest('tr');
             const m = row && row.textContent.match(/\b([A-Z][A-Za-z]{1,3})\s+-\s+[CLRWDG,\/]+\b/);
@@ -427,7 +466,9 @@ const SITE_DATA = 'data/';
         $('yahooStatus').textContent = "Couldn't read your league. Log in to Yahoo Fantasy in this browser and check the league ID, then try again.";
         return;
       }
-      const data = { lid, at: Date.now(), names: [...names], lastTeams: [...lastTeams] };
+      let mine = null;
+      try { mine = await myTeamNames(fetcher, lid); } catch (e) { /* FA flags still work without it */ }
+      const data = { lid, tid: teamIdTyped(), at: Date.now(), names: [...names], lastTeams: [...lastTeams], mine };
       localStorage.setItem('nhlPgYahoo', JSON.stringify(data));
       useYahoo(data);
     } catch (e) {
@@ -435,8 +476,9 @@ const SITE_DATA = 'data/';
     }
   }
   function useYahoo(data) {
-    state.yahoo = { names: new Set(data.names), lastTeams: new Set(data.lastTeams), owners: new Map() };
-    $('yahooStatus').textContent = `${data.names.length} rostered players in your league, checked ${new Date(data.at).toLocaleTimeString()}. Everyone else is marked FA.`;
+    state.yahoo = { names: new Set(data.names), lastTeams: new Set(data.lastTeams), owners: new Map((data.mine || []).map(n => [n, { mine: true }])) };
+    $('yahooStatus').textContent = `${data.names.length} rostered players in your league, checked ${new Date(data.at).toLocaleTimeString()}. Everyone else is marked FA. `
+      + (data.mine && data.mine.length ? `Found your team (${data.mine.length} players).` : `Couldn't find your team: paste your team's page URL in the box instead (it ends in /${data.lid}/<your team number>).`);
     render();
   }
   const isTaken = p => state.yahoo.names.has(normName(p.name)) || state.yahoo.lastTeams.has(lastName(p.name) + '|' + p.team);

@@ -1,6 +1,7 @@
 // Saves NHL stats for the rankings page:
 //   data/<season>-<gameType>.json and data/recent-<days>.json        skaters
 //   data/goalies-<season>-<gameType>.json and goalies-recent-<days>   goalies
+//   data/injuries.json                                                injuries and expected returns (ESPN)
 //   data/schedule.json                                                games per team, this week and next
 //   data/yahoo.json                                                   your Yahoo league's rosters (scripts/yahoo.mjs)
 // The current season is refreshed every run; past seasons are fetched once.
@@ -97,10 +98,26 @@ async function saveSchedule() {
   await writeIfChanged('data/schedule.json', 'days', { days });
 }
 
+// Injuries with expected return dates, from ESPN's public injury feed
+async function saveInjuries() {
+  const feed = await getJson('https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/injuries');
+  const players = (feed.injuries || []).flatMap(team => (team.injuries || []).map(i => {
+    const a = i.athlete || {}, d = i.details || {};
+    return {
+      name: a.displayName, last: a.lastName, team: (a.team && a.team.abbreviation) || '',
+      status: (d.fantasyStatus && d.fantasyStatus.abbreviation) || i.status || '',
+      type: d.type || '', detail: d.detail && d.detail !== 'Not Specified' ? d.detail : '',
+      back: d.returnDate || null, comment: (i.shortComment || '').length > 12 ? i.shortComment : '', date: i.date,
+    };
+  }));
+  await writeIfChanged('data/injuries.json', 'players', { players });
+}
+
 const exists = f => access(f).then(() => true, () => false);
 
 await mkdir('data', { recursive: true });
 await saveSchedule();
+try { await saveInjuries(); } catch (e) { console.log(`::warning title=Injuries::${e.message.replace(/\s+/g, ' ')}`); }
 // Yahoo league rosters (free agents); a Yahoo problem shouldn't stop the NHL stats update
 // (shown as a warning on the run, not a failure, so a Yahoo outage doesn't send an email every hour)
 try { await saveYahoo(process.env, writeIfChanged); } catch (e) { console.log(`::warning title=Yahoo::${e.message.replace(/\s+/g, ' ')}`); }
