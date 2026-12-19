@@ -104,4 +104,54 @@ export async function saveYahoo(env, writeIfChanged) {
   if (!players.length) throw new Error('Yahoo returned no rostered players');
   players.sort((a, b) => a.name.localeCompare(b.name)); // no roster order either
   await writeIfChanged('data/yahoo.json', 'players', { players });
+  await saveWeeks(token, league, writeIfChanged);
+}
+
+// Visits every object and array inside Yahoo's JSON
+function walk(x, fn) {
+  if (!x || typeof x !== 'object') return;
+  fn(x);
+  (Array.isArray(x) ? x : Object.values(x)).forEach(v => walk(v, fn));
+}
+
+// Each team's category totals for this week and last week, so the page can compare your week
+// with every team's. Teams are saved by number only (no team or manager names; the repo is public).
+async function saveWeeks(token, league, writeIfChanged) {
+  const meta = merge((await get(token, `league/${league}`)).league);
+  const current = Number(meta.current_week);
+  const settings = (await get(token, `league/${league}/settings`)).league;
+  const cats = [];
+  walk(settings, o => {
+    if (!o.stat_categories) return;
+    walk(o.stat_categories, s => {
+      const st = s.stat;
+      if (!st || st.stat_id == null || st.is_only_display_stat == 1 || st.enabled == 0) return;
+      cats.push({ id: String(st.stat_id), name: st.display_name || st.abbr || st.name, higherBetter: String(st.sort_order) !== '0', group: st.position_type || '' });
+    });
+  });
+  if (!cats.length) throw new Error('Yahoo settings had no stat categories');
+
+  const weeks = [];
+  for (const week of [current, current - 1].filter(w => w >= 1)) {
+    const board = (await get(token, `league/${league}/scoreboard;week=${week}`)).league;
+    const teams = [];
+    walk(board, o => {
+      if (!o.matchup) return;
+      const inMatchup = [];
+      walk(o.matchup, t => {
+        if (!Array.isArray(t.team)) return;
+        const info = merge(t.team[0]);
+        const statsObj = t.team.slice(1).map(merge).find(x => x.team_stats);
+        const stats = {};
+        walk(statsObj && statsObj.team_stats, s => {
+          if (s.stat && s.stat.stat_id != null) stats[String(s.stat.stat_id)] = s.stat.value;
+        });
+        inMatchup.push({ n: Number(info.team_id), mine: !!info.is_owned_by_current_login, stats });
+      });
+      inMatchup.forEach(t => { t.opp = (inMatchup.find(u => u !== t) || {}).n ?? null; teams.push(t); });
+    });
+    teams.sort((a, b) => a.n - b.n);
+    weeks.push({ week, teams });
+  }
+  await writeIfChanged('data/yahoo-weeks.json', 'weeks', { cats, weeks });
 }

@@ -56,6 +56,13 @@
   .pick { text-align: left; background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 13px; line-height: 1.35; }
   .pick:hover { border-color: var(--accent); }
   .pick .why { color: var(--muted); font-size: 12px; }
+  .h2h { padding: 0 24px 12px; font-size: 13px; }
+  .h2h summary { cursor: pointer; font-weight: 600; }
+  .h2h select { margin: 6px 0; font: inherit; padding: 2px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--text); }
+  .h2hwrap { margin: 6px 0 0; max-height: none; }
+  .h2h td.win { background: color-mix(in srgb, var(--good) 16%, transparent); }
+  .h2h td.loss { background: color-mix(in srgb, var(--bad) 14%, transparent); }
+  .h2h tr.me td { background: var(--head); }
 </style>
 </head>
 <body>
@@ -93,6 +100,7 @@
 </div>
 <div class="status" id="status">Loading…</div>
 <div class="picks" id="picks"></div>
+<details class="h2h" id="h2h" hidden><summary>My week vs every team</summary><select id="h2hWeek"></select><div id="h2hBody"></div></details>
 <div class="wrap"><table id="tbl"><thead></thead><tbody></tbody></table></div>
 <script>
 const SITE_DATA = 'data/';
@@ -275,6 +283,48 @@ const SITE_DATA = 'data/';
     } catch (e) { /* adds column just stays hidden */ }
   }
   const addsOf = p => state.adds && (state.adds.byName.get(normName(p.name)) || state.adds.byLastTeam.get(lastName(p.name) + '|' + p.team)) || null;
+
+  // ---------- My week vs every team (Yahoo API data saved by the hourly job) ----------
+  async function loadWeeks() {
+    if (typeof SITE_DATA === 'undefined') return;
+    try {
+      const res = await fetch(`${SITE_DATA}yahoo-weeks.json`, { cache: 'no-cache' });
+      if (!res.ok) return;
+      state.weeks = await res.json();
+      $('h2h').hidden = false;
+      $('h2hWeek').innerHTML = state.weeks.weeks.map((w, i) => `<option value="${i}">${i === 0 ? 'This week' : 'Last week'} (week ${w.week})</option>`).join('');
+      renderWeeks();
+    } catch (e) { /* panel stays hidden */ }
+  }
+  const statNum = v => { const n = parseFloat(String(v ?? '').replace(/,/g, '')); return Number.isFinite(n) ? n : null; };
+  function renderWeeks() {
+    const data = state.weeks; if (!data) return;
+    const wk = data.weeks[+$('h2hWeek').value || 0];
+    const me = wk && wk.teams.find(t => t.mine);
+    if (!me) { $('h2hBody').innerHTML = '<p class="dim">Your team wasn\'t found in this week\'s scoreboard.</p>'; return; }
+    const cats = data.cats;
+    let beat = 0, lost = 0, tied = 0;
+    const rows = wk.teams.filter(t => !t.mine).map(t => {
+      let w = 0, l = 0, d = 0;
+      const cells = cats.map(c => {
+        const a = statNum(me.stats[c.id]), b = statNum(t.stats[c.id]);
+        let cls = '';
+        if (a != null && b != null) {
+          if (a === b) { d++; cls = 'tie'; }
+          else if ((a > b) === c.higherBetter) { w++; cls = 'win'; } else { l++; cls = 'loss'; }
+        }
+        return `<td class="${cls}">${esc(t.stats[c.id] ?? '')}</td>`;
+      });
+      const res = w > l ? 'W' : w < l ? 'L' : 'T';
+      if (res === 'W') beat++; else if (res === 'L') lost++; else tied++;
+      return { t, w, l, d, res, html: cells.join('') };
+    }).sort((a, b) => (b.w - b.l) - (a.w - a.l));
+    $('h2hBody').innerHTML = `<p><b>You'd go ${beat}-${lost}-${tied} against the league this week.</b> <span class="dim">Green = you win that category against them, red = you lose it.</span></p>
+      <div class="wrap h2hwrap"><table><thead><tr><th class="l">Team</th><th>Cats</th><th>Result</th>${cats.map(c => `<th title="${c.higherBetter ? 'Higher' : 'Lower'} is better">${esc(c.name)}</th>`).join('')}</tr></thead><tbody>
+      <tr class="me"><td class="l"><b>You (team ${me.n})</b></td><td></td><td></td>${cats.map(c => `<td><b>${esc(me.stats[c.id] ?? '')}</b></td>`).join('')}</tr>
+      ${rows.map(r => `<tr><td class="l">Team ${r.t.n}${r.t.n === me.opp ? ' <span class="fa">your opponent</span>' : ''}</td><td>${r.w}-${r.l}-${r.d}</td><td class="${r.res === 'W' ? 'win' : r.res === 'L' ? 'loss' : 'tie'}"><b>${r.res}</b></td>${r.html}</tr>`).join('')}
+      </tbody></table></div>`;
+  }
 
   async function load() {
     const k = $('kind').value, span = $('span').value, recent = span !== 'season';
@@ -716,8 +766,11 @@ const SITE_DATA = 'data/';
     $('q').value = b.dataset.name; render();
   });
 
+  $('h2hWeek').addEventListener('change', renderWeeks);
+
   load();
   loadAdds();
+  loadWeeks();
   loadSchedule();
   loadInjuries();
   if (leagueId() || typeof SITE_DATA !== 'undefined') loadYahoo(false);
